@@ -25,7 +25,7 @@ if ($IncludePassThroughTest) { $targets += 'WebMapOverlayPassThrough' }
 if ($IncludeStaticRectTest) { $targets += 'WebMapOverlayStaticRect' }
 if ($IncludeSharedFrameTest) { $targets += 'WebMapOverlaySharedFrameTest' }
 if ($IncludeSharedFrameDiagnostic) { $targets += 'WebMapOverlaySharedFrameDiagnostic' }
-if ($IncludeMarkersTest) { $targets += 'WebMapOverlayUnloadTest' }
+if ($IncludeMarkersTest) { $targets += 'WebMapOverlayMarkersTest', 'WebMapOverlayUnloadTest' }
 & cmake --build $buildDirectory --config $Configuration --target $targets --parallel
 if ($LASTEXITCODE -ne 0) { throw 'Native Release build failed.' }
 
@@ -36,7 +36,7 @@ if ($IncludePassThroughTest) { $required += 'WebMapOverlayPassThrough.dll' }
 if ($IncludeStaticRectTest) { $required += 'WebMapOverlayStaticRect.dll' }
 if ($IncludeSharedFrameTest) { $required += 'WebMapOverlaySharedFrameTest.dll' }
 if ($IncludeSharedFrameDiagnostic) { $required += 'WebMapOverlaySharedFrameDiagnostic.dll' }
-if ($IncludeMarkersTest) { $required += 'WebMapOverlayUnloadTest.exe' }
+if ($IncludeMarkersTest) { $required += 'WebMapOverlayMarkersTest.exe', 'WebMapOverlayUnloadTest.exe' }
 foreach ($name in $required) {
   if (-not (Test-Path -LiteralPath (Join-Path $outputDirectory $name))) {
     throw "Native artifact is missing: $name"

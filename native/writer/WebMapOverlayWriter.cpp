@@ -11,6 +11,8 @@ static HANDLE g_frameMapping = nullptr;
 static SharedFrameMap* g_frameView = nullptr;
 static HANDLE g_controlMapping = nullptr;
 static SharedControl* g_controlView = nullptr;
+static HANDLE g_markersMapping = nullptr;
+static SharedMarkers* g_markersView = nullptr;
 
 static bool EnsureFrameMapping() {
     if (!g_frameMapping) {
@@ -47,6 +49,25 @@ static bool EnsureControlMapping() {
         g_controlView->version = kSharedVersion;
         g_controlView->size = sizeof(SharedControl);
         InterlockedExchange(&g_controlView->sequence, 1);
+    }
+    return true;
+}
+
+static bool EnsureMarkersMapping() {
+    if (!g_markersMapping) {
+        g_markersMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+            static_cast<DWORD>(sizeof(SharedMarkers)), kMarkersMappingName);
+    }
+    if (!g_markersView && g_markersMapping) {
+        g_markersView = static_cast<SharedMarkers*>(MapViewOfFile(g_markersMapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedMarkers)));
+    }
+    if (!g_markersView) return false;
+    if (!IsValidMarkersMap(g_markersView)) {
+        ZeroMemory(g_markersView, sizeof(SharedMarkers));
+        g_markersView->version = kMarkersVersion;
+        g_markersView->size = sizeof(SharedMarkers);
+        MemoryBarrier();
+        g_markersView->magic = kMarkersMagic;
     }
     return true;
 }
@@ -94,12 +115,61 @@ extern "C" __declspec(dllexport) int WmoResetControl() {
     return WmoWriteControl(0, 0.30f, 0.90f, 0, 0);
 }
 
+// Call the marker functions from one thread only.
+extern "C" __declspec(dllexport) int WmoInitializeMarkers() {
+    return EnsureMarkersMapping() ? 1 : 0;
+}
+
+// Returns the serial to pass to WmoWriteMarkers, 0 on failure.
+extern "C" __declspec(dllexport) uint32_t WmoWriteMarkerAtlas(const void* pixels, uint32_t size, uint32_t width, uint32_t height) {
+    if (!pixels || !IsValidMarkerAtlas(width, height) || size != width * height * 4 || !EnsureMarkersMapping()) return 0;
+    // Never write to the atlas that the published positions use.
+    const LONG current = static_cast<LONG>(g_markersView->positions.atlasSerial);
+    MarkerAtlas& atlas = g_markersView->atlases[current != 0 && g_markersView->atlases[0].serial == current ? 1 : 0];
+    uint32_t serial = (g_markersView->lastSerial + 1) & 0x7FFFFFFF;
+    if (serial == 0) serial = 1;
+    InterlockedExchange(&atlas.serial, 0);
+    atlas.width = width;
+    atlas.height = height;
+    std::memcpy(atlas.pixels, pixels, size);
+    g_markersView->lastSerial = serial;
+    InterlockedExchange(&atlas.serial, static_cast<LONG>(serial));
+    return serial;
+}
+
+extern "C" __declspec(dllexport) int WmoWriteMarkers(uint32_t atlasSerial, const void* camera, const void* entries, uint32_t size, uint32_t count) {
+    if (!camera || count > kMaxMarkers || size < count * sizeof(MarkerEntry) || (count && !entries) || !EnsureMarkersMapping()) return 0;
+    LONG64 sequence = InterlockedIncrement64(&g_markersView->sequence);
+    // Keep odd = writing even if a previous overlay died in the middle of a write.
+    if ((sequence & 1) == 0) InterlockedIncrement64(&g_markersView->sequence);
+    MarkerPositions& positions = g_markersView->positions;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    positions.updatedAt = now.QuadPart;
+    std::memcpy(&positions.camera, camera, sizeof(positions.camera));
+    positions.atlasSerial = atlasSerial;
+    positions.count = count;
+    if (count) std::memcpy(positions.entries, entries, count * sizeof(MarkerEntry));
+    InterlockedIncrement64(&g_markersView->sequence);
+    return 1;
+}
+
+// Milliseconds since the hook last ran, -1 if it never ran.
+extern "C" __declspec(dllexport) int WmoMarkersHookAge() {
+    if (!EnsureMarkersMapping()) return -1;
+    const LONG64 tick = InterlockedCompareExchange64(&g_markersView->hookTick, 0, 0);
+    if (tick == 0) return -1;
+    return static_cast<int>(std::clamp<LONG64>(static_cast<LONG64>(GetTickCount64()) - tick, 0, 0x7FFFFFFF));
+}
+
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_DETACH) {
         if (g_frameView) UnmapViewOfFile(g_frameView);
         if (g_frameMapping) CloseHandle(g_frameMapping);
         if (g_controlView) UnmapViewOfFile(g_controlView);
         if (g_controlMapping) CloseHandle(g_controlMapping);
+        if (g_markersView) UnmapViewOfFile(g_markersView);
+        if (g_markersMapping) CloseHandle(g_markersMapping);
     }
     return TRUE;
 }

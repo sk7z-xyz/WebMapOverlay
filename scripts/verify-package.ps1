@@ -19,7 +19,19 @@ if ($LASTEXITCODE -ne 0) {
 
 $requiredEntries = @(
   '\src\main\main.js',
+  '\src\main\ally-marker-worker.js',
+  '\src\main\ally-markers.js',
+  '\src\main\ally-tracker.js',
+  '\src\main\game-camera.js',
+  '\src\main\game-layout.js',
   '\src\main\hook-unloader.js',
+  '\src\main\ingame-markers.js',
+  '\src\main\marker-projection.js',
+  '\src\main\marker-writer.js',
+  '\src\main\process-memory.js',
+  '\src\main\spot-tracker.js',
+  '\src\main\vehicle-health.js',
+  '\src\main\webmap-stream.js',
   '\src\main\app-paths.js',
   '\src\main\signed-updates.js',
   '\src\main\update-signature.js',
@@ -30,8 +42,10 @@ $requiredEntries = @(
   '\src\main\window-tracker-script.js',
   '\src\main\native-bridge.js',
   '\src\preload.js',
+  '\src\markers-preload.js',
   '\src\renderer\config.html',
   '\src\renderer\keybindings.html',
+  '\src\renderer\markers.html',
   '\package.json',
   '\assets\webmap_mini.png'
 )

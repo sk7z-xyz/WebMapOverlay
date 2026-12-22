@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, screen, session } = require('electron');
 const { pathToFileURL } = require('url');
 const { createSignedUpdateGuard } = require('./signed-updates');
 const { assertNoSymlinkPath } = require('./path-safety');
@@ -10,6 +10,7 @@ const packageJson = require(appPaths.packageJson);
 const windowTrackerScript = require('./window-tracker-script');
 const nativeBridge = require('./native-bridge');
 const { parseTrackerStatus } = require('./tracker-status');
+const { AllyMarkers } = require('./ally-markers');
 const { HookUnloader, mayRemainAfter } = require('./hook-unloader');
 const {
   DEFAULT_MAP_ZOOM,
@@ -57,6 +58,8 @@ let overlayOpacity = 0.90;
 let overlayAnchor = 'bottom-left';
 let overlayMapZoom = DEFAULT_MAP_ZOOM;
 let lastGameRect = null;
+let lastGameClientRect = null;
+let ownDisplayName = '';
 let isQuitting = false;
 let overlaySettings = null;
 let currentHostUserName = '';
@@ -102,6 +105,7 @@ let injectionCaptureWidth = 512;
 let injectionCaptureHeight = 512;
 let injectionNavigationId = 0;
 let injectionRequestedByUser = false;
+const allyMarkers = new AllyMarkers({ BrowserWindow });
 const hookUnloader = new HookUnloader(spawn);
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -122,6 +126,7 @@ function loadSettings() {
       mapZoom: normalizeMapZoom(saved.mapZoom),
       overlayAnchor: normalizeOverlayAnchor(saved.overlayAnchor),
       overlayMode: normalizeOverlayMode(saved.overlayMode),
+      allyMarkers: Boolean(saved.allyMarkers),
       injectionWarningAccepted: Boolean(saved.injectionWarningAccepted),
       injectionAutoStartAllowed: Boolean(saved.injectionAutoStartAllowed),
       keyBindings: normalizeKeyBindings(saved),
@@ -137,6 +142,7 @@ function loadSettings() {
       launchWithStormworks: false,
       autoExitOnStormworksExit: false,
       overlayMode: 'safe',
+      allyMarkers: false,
       injectionWarningAccepted: false,
       injectionAutoStartAllowed: false,
       overlayAnchor: 'bottom-left', keyBindings: { ...defaultKeyBindings },
@@ -228,6 +234,7 @@ function saveSettings(settings) {
     mapZoom: normalizeMapZoom(settings.mapZoom ?? existing.mapZoom),
     overlayAnchor: normalizeOverlayAnchor(settings.overlayAnchor ?? existing.overlayAnchor),
     overlayMode: normalizeOverlayMode(settings.overlayMode ?? existing.overlayMode),
+    allyMarkers: Boolean(settings.allyMarkers ?? existing.allyMarkers),
     injectionWarningAccepted: Boolean(settings.injectionWarningAccepted ?? existing.injectionWarningAccepted),
     injectionAutoStartAllowed: Boolean(settings.injectionAutoStartAllowed ?? existing.injectionAutoStartAllowed),
     keyBindings: normalizeKeyBindings({ ...existing, ...settings }),
@@ -249,6 +256,34 @@ function nativeResourcePath(name) {
 
 function injectorPath() { return nativeResourcePath('WebMapOverlayInjector.exe'); }
 function hookDllPath() { return nativeResourcePath('WebMapOverlayHook.dll'); }
+
+// 味方の印は、通常オーバーレイでは透明ウィンドウに、ゲーム内描画では地図と同じくゲームの画面に描く。
+// 状態が変わりうる所から何度呼んでもよい。
+function syncAllyMarkers() {
+  const running = Boolean(overlaySettings) && !isQuitting;
+  const ingame = overlayMode === 'injection';
+  allyMarkers.sync({
+    enabled: running && Boolean(overlaySettings.allyMarkers),
+    pid: stormworksWindowAvailable && (!ingame || lastInjectedPid === currentStormworksPid) ? currentStormworksPid : 0,
+    stream: running && currentHostUserName && overlaySettings.userName ? {
+      url: overlaySettings.url || defaultUrl,
+      hostUserName: currentHostUserName,
+      userName: ownDisplayName,
+      steamId: String(overlaySettings.userName),
+    } : null,
+    rect: lastGameClientRect,
+    // 透明ウィンドウはほかのアプリの上に浮くので、ゲームが前面のときだけ出す。ゲーム内描画は地図と同じく常に出す。
+    visible: overlayVisible && (ingame || gameActive),
+    ingame: ingame ? { writerPath: nativeResourcePath('WebMapOverlayWriter.dll'), scale: gameDisplayScale() } : null,
+  });
+}
+
+// ゲームがある画面の表示倍率。ゲームの中では Windows が拡大しないので、印を大きく作る。
+function gameDisplayScale() {
+  if (!lastGameClientRect) return 1;
+  const { left, top, right, bottom } = lastGameClientRect;
+  return screen.getDisplayMatching({ x: left, y: top, width: right - left, height: bottom - top }).scaleFactor;
+}
 
 function activeOverlayContents() {
   const window = overlayMode === 'injection' ? injectionOverlayWindow : overlayWindow;
@@ -471,6 +506,8 @@ function keepOverlayAboveGame(force = false) {
   if (!force && now - lastOverlayRaiseAt < 500) return;
   try {
     // Stormworksが後から自身を前面へ移動しても、フォーカスを奪わず重なり順だけ戻す。
+    // 印の窓は画面全体を覆う。繰り返し重ね直すとゲームのマウス操作に響くおそれがあるので、出し直すときだけにする。
+    if (force) allyMarkers.raise();
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
     overlayWindow.moveTop();
     lastOverlayRaiseAt = now;
@@ -595,6 +632,7 @@ async function refreshOverlayHost() {
       return;
     }
     const online = ownPlayers.find((player) => player.is_online);
+    if (online) ownDisplayName = String(online.user_name || '');
     if (!online) {
       currentHostUserName = '';
       overlayDiagnostics = { ...overlayDiagnostics, apiStatus: '未接続（オフライン）', updatedAt: Date.now() };
@@ -904,7 +942,8 @@ function createOverlay(settings, requestedMode = normalizeOverlayMode(settings?.
     // WebMap は映像表示専用。ページ側に音声要素が追加されてもゲーム中に再生しない。
     overlayWindow.webContents.setAudioMuted(true);
     overlayWindow.setOpacity(overlayOpacity);
-    overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+    // forward は付けない。PC全体のマウスの動きがこのプロセスを通るようになり、ゲームの視点が乱れる。
+    overlayWindow.setIgnoreMouseEvents(true);
     overlayWindow.webContents.on('did-finish-load', () => {
       overlayPageReady = true;
       blankOverlayCount = 0;
@@ -1064,6 +1103,8 @@ function startWindowTracker() {
           }
           scheduleInjectionAttempt();
         }
+      } else if (trackerStatus?.type === 'client') {
+        lastGameClientRect = trackerStatus;
       } else if (trackerStatus?.type === 'none') {
         trackerRestartAttempts = 0;
         setStormworksState('tracker:none', false, false, trackerStatus.pid);
@@ -1161,6 +1202,8 @@ function startWindowTracker() {
         console.log(`MiniMap opacity: ${Math.round(overlayOpacity * 100)}%`);
       }
     }
+    // 位置の行は約0.1秒ごとに届くので、設定・接続先・前面の変化もここで反映される。
+    if (lines.length > 0) syncAllyMarkers();
   });
   const restartTracker = (detail) => {
     if (trackerProcess !== spawnedTracker) return;
@@ -1175,6 +1218,7 @@ function startWindowTracker() {
       clearTimeout(injectionMonitorTimer);
       injectionMonitorTimer = null;
     }
+    syncAllyMarkers();
     if (!overlaySettings || isQuitting) return;
     hideOverlay('tracker-unavailable', detail);
     if (overlayMode === 'injection') setInjectionStatus('待機中', 'Stormworksの前面状態を確認できません');
@@ -1257,7 +1301,9 @@ function stopOverlay() {
   injectionPageReady = false;
   injectionRequestedByUser = false;
   lastGameRect = null;
+  lastGameClientRect = null;
   overlayVisible = true;
+  syncAllyMarkers();
   overlayMode = 'safe';
   injectionNativeReady = false;
   overlayDiagnostics = { displayReason: 'stopped', apiStatus: '未確認', detail: '', updatedAt: Date.now() };
@@ -1789,6 +1835,7 @@ ipcMain.handle('overlay-diagnostics', () => ({
   opacityPercent: Math.round(overlayOpacity * 100),
   overlaySizePercent: Math.round(overlayRatio * 100),
   mapZoom: overlayMapZoom,
+  allyMarkers: allyMarkers.status,
   ...overlayDiagnostics,
 }));
 
@@ -1842,6 +1889,7 @@ if (hasSingleInstanceLock) {
 app.on('before-quit', () => {
   isQuitting = true;
   if (updateCheckTimer) clearInterval(updateCheckTimer);
+  allyMarkers.stop();
   if (trackerProcess) trackerProcess.kill();
   if (injectionNativeReady) {
     try { nativeBridge.reset(); } catch (error) { console.error(`before-quit control reset failed: ${error.message}`); }

@@ -5,6 +5,16 @@ using System.Runtime.InteropServices;
 public static class WindowRectNative {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
+  // タイトルバーや枠を除いた、ゲームの映像が出ている範囲（画面座標）。
+  public static string ClientRectText(IntPtr hWnd) {
+    RECT rect;
+    var origin = new POINT();
+    if (!GetClientRect(hWnd, out rect) || !ClientToScreen(hWnd, ref origin)) return "";
+    return "client:" + origin.X + "," + origin.Y + "," + (origin.X + rect.Right) + "," + (origin.Y + rect.Bottom);
+  }
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -224,6 +234,8 @@ while ($true) {
         $windowPid = [uint32]0
         [WindowRectNative]::GetWindowThreadProcessId($stormworksWindow, [ref]$windowPid) | Out-Null
         if ([WindowRectNative]::GetWindowRect($stormworksWindow, [ref]$rect)) {
+          $clientRect = [WindowRectNative]::ClientRectText($stormworksWindow)
+          if ($clientRect) { Write-Output $clientRect }
           $activeFlag = if ($active) { 1 } else { 0 }
           Write-Output "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom),$windowPid,$activeFlag"
         } elseif (-not $active) {

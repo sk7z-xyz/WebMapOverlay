@@ -12,6 +12,10 @@ function parseTrackerStatus(value) {
       active: rect[6] === undefined ? true : rect[6] === '1',
     };
   }
+  const client = line.match(/^client:(-?\d+),(-?\d+),(-?\d+),(-?\d+)$/);
+  if (client) {
+    return { type: 'client', left: Number(client[1]), top: Number(client[2]), right: Number(client[3]), bottom: Number(client[4]) };
+  }
   if (line === 'exited') return { type: 'exited' };
   const none = line.match(/^none(?::(\d+))?$/);
   if (none) return { type: 'none', pid: Number(none[1] || 0) };

@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+  <title>WebMap Overlay Markers</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+    #canvas { display: none; }
+    .marker { position: absolute; left: 0; top: 0; will-change: transform; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <script>
+    const canvas = document.getElementById('canvas');
+    const mainContext = canvas.getContext('2d');
+    let context = mainContext; // drawMarker() などの描き先
+    const shown = new Map();
+    let markers = [];
+    let requested = false;
+
+    function distanceText(meters) {
+      return meters < 1000 ? `${meters} m` : `${(meters / 1000).toFixed(1)} km`;
+    }
+
+    const SMALL_FONT = '12px "Segoe UI", "Yu Gothic UI", sans-serif';
+    const BOLD_FONT = '600 13px "Segoe UI", "Yu Gothic UI", sans-serif';
+    const BAR_WIDTH = 76;
+    const BAR_HEIGHT = 6;
+    const ATLAS_SIZE = 1024;
+    const SPRITE_ABOVE = 84;
+    const SPRITE_BELOW = 2;
+    const MAX_TEXT_WIDTH = 300;
+    const MAX_SPOT_NAME = 16;
+
+    function infoText({ health, distance }) {
+      return health ? `${health.percent}% ・ ${distanceText(distance)}` : distanceText(distance);
+    }
+
+    function spotText({ name, distance }) {
+      const letters = Array.from(name);
+      const short = letters.length > MAX_SPOT_NAME ? `${letters.slice(0, MAX_SPOT_NAME - 1).join('')}…` : name;
+      return `${short} ・ ${distanceText(distance)}`;
+    }
+
+    // 画像の幅には上限がある。入りきらない名前は、両端が切れないように末尾を省く。
+    function nameText({ name }) {
+      context.font = BOLD_FONT;
+      if (context.measureText(name).width <= MAX_TEXT_WIDTH) return name;
+      const letters = Array.from(name);
+      while (letters.length > 0 && context.measureText(`${letters.join('')}…`).width > MAX_TEXT_WIDTH) letters.pop();
+      return `${letters.join('')}…`;
+    }
+
+    function outlinedText(text, x, y, color) {
+      context.fillStyle = color;
+      context.strokeText(text, x, y);
+      context.fillText(text, x, y);
+    }
+
+    function healthColor(percent) {
+      if (percent <= 25) return '#ff6b60';
+      return percent <= 50 ? '#ffd24a' : '#62e88a';
+    }
+
+    // 残りを色で、続けて受けた分を白で示す。
+    function drawHealthBar({ percent, recentPercent }, left, top) {
+      const rest = (BAR_WIDTH * percent) / 100;
+      const lost = Math.min(BAR_WIDTH - rest, (BAR_WIDTH * recentPercent) / 100);
+      context.fillStyle = 'rgba(0, 0, 0, 0.75)';
+      context.fillRect(left - 1, top - 1, BAR_WIDTH + 2, BAR_HEIGHT + 2);
+      context.fillStyle = healthColor(percent);
+      context.fillRect(left, top, rest, BAR_HEIGHT);
+      context.fillStyle = '#ffffff';
+      context.fillRect(left + rest, top, lost, BAR_HEIGHT);
+    }
+
+    // スポットした地点。ひし形の下の角が、その場所を指す。
+    function drawSpot(marker, x, y) {
+      context.save();
+      context.globalAlpha = marker.spot.opacity;
+      context.textAlign = 'center';
+      context.lineJoin = 'round';
+      context.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      context.fillStyle = '#ffa033';
+      context.lineWidth = 3;
+      context.beginPath();
+      context.moveTo(x, y - 2);
+      context.lineTo(x - 8, y - 12);
+      context.lineTo(x, y - 22);
+      context.lineTo(x + 8, y - 12);
+      context.closePath();
+      context.stroke();
+      context.fill();
+      context.fillStyle = '#1b1b1b';
+      context.beginPath();
+      context.arc(x, y - 12, 2.5, 0, Math.PI * 2);
+      context.fill();
+      context.font = BOLD_FONT;
+      outlinedText(spotText(marker), x, y - 28, '#ffc37d');
+      context.restore();
+    }
+
+    // x, y は味方の場所。印はその少し上に描く。
+    function drawMarker(marker, x, y) {
+      if (marker.spot) { drawSpot(marker, x, y); return; }
+      const { health, destroyed } = marker;
+      context.textAlign = 'center';
+      context.lineJoin = 'round';
+      context.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      context.fillStyle = destroyed ? '#b3b3b3' : '#62e88a';
+      context.lineWidth = 3;
+      context.beginPath();
+      context.moveTo(x, y - 6);
+      context.lineTo(x - 6, y - 16);
+      context.lineTo(x + 6, y - 16);
+      context.closePath();
+      context.stroke();
+      context.fill();
+      // 下から順に: 割合と距離（撃破なら「撃破」）、HPのバー、名前、受けたダメージ。
+      context.font = destroyed ? BOLD_FONT : SMALL_FONT;
+      if (destroyed) outlinedText('撃破', x, y - 21, '#ff8a80');
+      else outlinedText(infoText(marker), x, y - 21, '#ffffff');
+      const nameY = health ? y - 48 : y - 37;
+      if (health) drawHealthBar(health, x - BAR_WIDTH / 2, y - 43);
+      const name = nameText(marker);
+      context.font = BOLD_FONT;
+      outlinedText(name, x, nameY, destroyed ? '#d1d1d1' : '#8df0ab');
+      if (health && health.recent > 0) outlinedText(`−${health.recent}`, x, nameY - 16, '#ffc861');
+    }
+
+    function spriteWidth(marker) {
+      context.font = BOLD_FONT;
+      if (marker.spot) return Math.min(MAX_TEXT_WIDTH, context.measureText(spotText(marker)).width) + 8;
+      const name = context.measureText(nameText(marker)).width;
+      context.font = SMALL_FONT;
+      return Math.min(MAX_TEXT_WIDTH, Math.max(BAR_WIDTH, name, context.measureText(infoText(marker)).width)) + 8;
+    }
+
+    // 印を1枚の画像に並べる。入りきらない分は省く（近い味方が先に来る）。
+    function drawSprites({ id, scale, markers: contents }) {
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      const height = Math.ceil((SPRITE_ABOVE + SPRITE_BELOW) * scale);
+      const sprites = [];
+      let x = 0;
+      let y = 0;
+      let usedWidth = 0;
+      for (const marker of contents) {
+        const width = Math.min(ATLAS_SIZE, Math.ceil(spriteWidth(marker) * scale));
+        if (x + width > ATLAS_SIZE) { x = 0; y += height; }
+        if (y + height > ATLAS_SIZE) break;
+        sprites.push({ key: marker.key, x, y, width, height, anchorX: Math.floor(width / 2), anchorY: Math.round(SPRITE_ABOVE * scale) });
+        x += width;
+        usedWidth = Math.max(usedWidth, x);
+      }
+      if (sprites.length === 0) return null;
+      canvas.width = usedWidth;
+      canvas.height = y + (y + height > ATLAS_SIZE ? 0 : height);
+      sprites.forEach((sprite, index) => {
+        context.save();
+        context.beginPath();
+        context.rect(sprite.x, sprite.y, sprite.width, sprite.height);
+        context.clip();
+        context.setTransform(scale, 0, 0, scale, sprite.x + sprite.anchorX, sprite.y + sprite.anchorY);
+        drawMarker(contents[index], 0, 0);
+        context.restore();
+      });
+      const { width: atlasWidth, height: atlasHeight } = canvas;
+      return { id, width: atlasWidth, height: atlasHeight, pixels: context.getImageData(0, 0, atlasWidth, atlasHeight).data, sprites };
+    }
+
+    // 印ごとの小さな画像を動かすだけにする。画面全体を毎回描き直すと、GPU を使わない設定では
+    // 4K で CPU を1コア使い切り、ゲームの操作まで乱れる。
+    function draw() {
+      requested = false;
+      const ratio = window.devicePixelRatio || 1;
+      const gone = new Set(shown.keys());
+      markers.forEach((marker, index) => {
+        gone.delete(marker.key);
+        let item = shown.get(marker.key);
+        if (!item) {
+          item = { element: document.createElement('canvas'), content: '', order: -1, halfWidth: 0 };
+          item.element.className = 'marker';
+          document.body.append(item.element);
+          shown.set(marker.key, item);
+        }
+        const { x, y, ...look } = marker;
+        const content = JSON.stringify([ratio, look]);
+        if (content !== item.content) {
+          item.content = content;
+          drawElement(item, marker, ratio);
+        }
+        if (index !== item.order) {
+          item.order = index;
+          item.element.style.zIndex = index;
+        }
+        // 画素の境目に合わせないと、文字がぼやける。
+        const left = Math.round(x * window.innerWidth * ratio) / ratio - item.halfWidth;
+        const top = Math.round(y * window.innerHeight * ratio) / ratio - SPRITE_ABOVE;
+        item.element.style.transform = `translate(${left}px, ${top}px)`;
+      });
+      for (const key of gone) {
+        shown.get(key).element.remove();
+        shown.delete(key);
+      }
+    }
+
+    function drawElement(item, marker, ratio) {
+      const { element } = item;
+      const halfWidth = Math.ceil((spriteWidth(marker) * ratio) / 2);
+      element.width = halfWidth * 2;
+      element.height = Math.ceil((SPRITE_ABOVE + SPRITE_BELOW) * ratio);
+      element.style.width = `${element.width / ratio}px`;
+      element.style.height = `${element.height / ratio}px`;
+      item.halfWidth = halfWidth / ratio;
+      context = element.getContext('2d');
+      context.setTransform(ratio, 0, 0, ratio, halfWidth, SPRITE_ABOVE * ratio);
+      drawMarker(marker, 0, 0);
+      context = mainContext;
+    }
+
+    function requestDraw() {
+      if (requested) return;
+      requested = true;
+      requestAnimationFrame(draw);
+    }
+
+    window.allyMarkers.onMarkers((next) => { markers = next; requestDraw(); });
+    window.allyMarkers.onSprites(drawSprites);
+    window.addEventListener('resize', requestDraw);
+  </script>
+</body>
+</html>
