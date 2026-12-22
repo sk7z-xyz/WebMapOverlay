@@ -121,6 +121,7 @@ function frame() {
     else if (!connected) sendStatus('connecting');
     else if (!camera) sendStatus('no-camera');
     else if (ingame?.hookMissing(now)) sendStatus('no-hook');
+    else if (!tracker.isReceiving(now)) sendStatus('no-data');
     else if (!tracker.ownTeam) sendStatus('no-team');
     else sendStatus('running', allies.reduce((sum, ally) => sum + ally.players, 0));
     showMarkers(markers, now);

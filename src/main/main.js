@@ -11,6 +11,7 @@ const windowTrackerScript = require('./window-tracker-script');
 const nativeBridge = require('./native-bridge');
 const { parseTrackerStatus } = require('./tracker-status');
 const { AllyMarkers } = require('./ally-markers');
+const { PopupHide } = require('./popup-hide');
 const { HookUnloader, mayRemainAfter } = require('./hook-unloader');
 const {
   DEFAULT_MAP_ZOOM,
@@ -107,6 +108,7 @@ let injectionCaptureHeight = 512;
 let injectionNavigationId = 0;
 let injectionRequestedByUser = false;
 const allyMarkers = new AllyMarkers({ BrowserWindow });
+const popupHide = new PopupHide();
 const hookUnloader = new HookUnloader(spawn);
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -263,20 +265,23 @@ function hookDllPath() { return nativeResourcePath('WebMapOverlayHook.dll'); }
 function syncAllyMarkers() {
   const running = Boolean(overlaySettings) && !isQuitting;
   const ingame = overlayMode === 'injection';
+  const enabled = running && Boolean(overlaySettings.allyMarkers);
+  const stream = running && currentHostUserName && overlaySettings.userName ? {
+    url: overlaySettings.url || defaultUrl,
+    hostUserName: currentHostUserName,
+    userName: ownDisplayName,
+    steamId: String(overlaySettings.userName),
+  } : null;
   allyMarkers.sync({
-    enabled: running && Boolean(overlaySettings.allyMarkers),
+    enabled,
     pid: stormworksWindowAvailable && (!ingame || lastInjectedPid === currentStormworksPid) ? currentStormworksPid : 0,
-    stream: running && currentHostUserName && overlaySettings.userName ? {
-      url: overlaySettings.url || defaultUrl,
-      hostUserName: currentHostUserName,
-      userName: ownDisplayName,
-      steamId: String(overlaySettings.userName),
-    } : null,
+    stream,
     rect: lastGameClientRect,
     // 透明ウィンドウはほかのアプリの上に浮くので、ゲームが前面のときだけ出す。ゲーム内描画は地図と同じく常に出す。
     visible: overlayVisible && (ingame || gameActive),
     ingame: ingame ? { writerPath: nativeResourcePath('WebMapOverlayWriter.dll'), scale: gameDisplayScale() } : null,
   });
+  popupHide.sync(enabled ? stream : null, allyMarkers.status.state === 'running');
 }
 
 // ゲームがある画面の表示倍率。ゲームの中では Windows が拡大しないので、印を大きく作る。
@@ -1894,6 +1899,7 @@ app.on('before-quit', () => {
   isQuitting = true;
   if (updateCheckTimer) clearInterval(updateCheckTimer);
   allyMarkers.stop();
+  popupHide.release();
   if (trackerProcess) trackerProcess.kill();
   if (injectionNativeReady) {
     try { nativeBridge.reset(); } catch (error) { console.error(`before-quit control reset failed: ${error.message}`); }
