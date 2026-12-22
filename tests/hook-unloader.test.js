@@ -45,3 +45,42 @@ test('an unload that cannot be confirmed is never reported as removed', async ()
   alive = false;
   for (const end of [5, 17, 19]) assert.equal(await result(end), 'removed', 'ゲームが終わっていれば残らない');
 });
+
+test('quitting while the DLL is being loaded also unloads it', async () => {
+  const source = require('node:fs').readFileSync(require.resolve('../src/main/main.js'), 'utf8').replace(/\r\n/g, '\n');
+  const [attempt] = /async function attemptInjection\(\) \{[\s\S]*?\n\}/.exec(source);
+  const [unload] = /function unloadFromGame\(\) \{[\s\S]*?\n\}/.exec(source);
+  const run = (quit, last = 0, leftover = 0) => {
+    const spawned = [];
+    const unloaded = [];
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const app = new Function('spawn', 'unloadInjectedHook', 'mayRemainAfter', `
+      let overlayMode = 'injection', overlaySettings = {}, isQuitting = false, currentStormworksPid = 7, stormworksWindowAvailable = true;
+      let lastInjectedPid = ${last}, leftoverHookPid = ${leftover}, injectingPid = 0;
+      const hookUnloader = { running: null }, fs = { existsSync: () => true };
+      const injectorPath = () => 'injector.exe', hookDllPath = () => 'hook.dll';
+      const setInjectionStatus = () => {}, assertNoSymlinkPath = () => {};
+      ${attempt}
+      ${unload}
+      return { attemptInjection, stop(quit) { if (quit) isQuitting = true; else overlaySettings = null; unloadFromGame(); } };`)(
+      (...call) => { spawned.push(call); return child; }, (pid) => unloaded.push(pid), mayRemainAfter,
+    );
+    const finished = app.attemptInjection();
+    app.stop(quit);
+    return { child, finished, spawned, unloaded };
+  };
+  const quitting = run(true);
+  assert.deepEqual(quitting.unloaded, [7], '読み込みの完了を待たずに予約する');
+  assert.equal(quitting.spawned[0][2].detached, true, '読み込みは、アプリが終わっても最後まで続ける');
+  // 読み込み中に終了したゲーム（5）の記録が残っていても、今のゲーム（7）を漏らさない。
+  assert.deepEqual(run(true, 5).unloaded, [5, 7]);
+  assert.deepEqual(run(true, 0, 5).unloaded, [5, 7]);
+  assert.deepEqual(run(true, 0, 7).unloaded, [7], '同じゲームは1回だけ');
+  // 停止だけならアプリは残るので、読み込みが終わってから外す。
+  const stopped = run(false);
+  assert.deepEqual(stopped.unloaded, []);
+  stopped.child.exitCode = 0;
+  stopped.child.emit('close');
+  await stopped.finished;
+  assert.deepEqual(stopped.unloaded, [7]);
+});

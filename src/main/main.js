@@ -97,7 +97,8 @@ let currentStormworksPid = 0;
 let lastInjectedPid = 0;
 // 読み込みに失敗しても、DLL が残っているかもしれないゲーム。停止するときに外す。
 let leftoverHookPid = 0;
-let injectionAttemptInFlight = false;
+// DLL を読み込んでいる最中のゲーム。読み込んでいないときは 0。
+let injectingPid = 0;
 let injectionMonitorTimer = null;
 let injectionNativeReady = false;
 let injectionPageReady = false;
@@ -734,10 +735,12 @@ async function unloadInjectedHook(pid) {
 }
 
 function unloadFromGame() {
-  const pid = lastInjectedPid || leftoverHookPid;
+  // 終了するときは、読み込みの完了を待てない。取り外しは、読み込みが終わるまで注入部品の中で待つ。
+  // 前に終了したゲームの記録が残っていることもあるので、覚えているゲームはすべて外す。
+  const pids = new Set([lastInjectedPid, leftoverHookPid, isQuitting ? injectingPid : 0]);
   lastInjectedPid = 0;
   leftoverHookPid = 0;
-  if (pid) void unloadInjectedHook(pid);
+  for (const pid of pids) if (pid) void unloadInjectedHook(pid);
 }
 
 function finishInjection(detail) {
@@ -751,7 +754,7 @@ function finishInjection(detail) {
 }
 
 async function attemptInjection() {
-  if (overlayMode !== 'injection' || !overlaySettings || isQuitting || injectionAttemptInFlight) return;
+  if (overlayMode !== 'injection' || !overlaySettings || isQuitting || injectingPid) return;
   if (hookUnloader.running) {
     await hookUnloader.running;
     scheduleInjectionAttempt();
@@ -777,12 +780,13 @@ async function attemptInjection() {
     return;
   }
   const targetPid = currentStormworksPid;
-  injectionAttemptInFlight = true;
+  injectingPid = targetPid;
   setInjectionStatus('注入中', 'StormworksへDLLを読み込んでいます');
   // DLLを読み込むだけでは描画フックは有効にならない。明示的に初期化エクスポートを呼び出す。
   assertNoSymlinkPath(executable);
   assertNoSymlinkPath(hook);
-  const child = spawn(executable, [String(targetPid), hook, 'WmoInitializeHook'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // detached: 読み込みの途中でアプリが終了しても、注入部品を道連れで止めない。
+  const child = spawn(executable, [String(targetPid), hook, 'WmoInitializeHook'], { windowsHide: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let errorOutput = '';
   child.stdout.on('data', (chunk) => { output += chunk.toString(); });
@@ -795,7 +799,7 @@ async function attemptInjection() {
     child.once('close', () => resolve());
   });
   const code = child.exitCode;
-  injectionAttemptInFlight = false;
+  injectingPid = 0;
   // 読み込んでいる間に停止されたときは、読み込んだものを残さない。
   if (mayRemainAfter(code) && (overlayMode !== 'injection' || !overlaySettings || isQuitting)) {
     void unloadInjectedHook(targetPid);
