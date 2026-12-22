@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, screen, session } = require('electron');
 const { pathToFileURL } = require('url');
 const { createSignedUpdateGuard } = require('./signed-updates');
 const { assertNoSymlinkPath } = require('./path-safety');
@@ -10,6 +10,8 @@ const packageJson = require(appPaths.packageJson);
 const windowTrackerScript = require('./window-tracker-script');
 const nativeBridge = require('./native-bridge');
 const { parseTrackerStatus } = require('./tracker-status');
+const { AllyMarkers } = require('./ally-markers');
+const { HookUnloader, mayRemainAfter } = require('./hook-unloader');
 const {
   DEFAULT_MAP_ZOOM,
   DEFAULT_OVERLAY_RATIO,
@@ -56,6 +58,8 @@ let overlayOpacity = 0.90;
 let overlayAnchor = 'bottom-left';
 let overlayMapZoom = DEFAULT_MAP_ZOOM;
 let lastGameRect = null;
+let lastGameClientRect = null;
+let ownDisplayName = '';
 let isQuitting = false;
 let overlaySettings = null;
 let currentHostUserName = '';
@@ -91,7 +95,10 @@ let overlayDiagnostics = {
 let overlayMode = 'safe';
 let currentStormworksPid = 0;
 let lastInjectedPid = 0;
-let injectionAttemptInFlight = false;
+// 読み込みに失敗しても、DLL が残っているかもしれないゲーム。停止するときに外す。
+let leftoverHookPid = 0;
+// DLL を読み込んでいる最中のゲーム。読み込んでいないときは 0。
+let injectingPid = 0;
 let injectionMonitorTimer = null;
 let injectionNativeReady = false;
 let injectionPageReady = false;
@@ -99,6 +106,8 @@ let injectionCaptureWidth = 512;
 let injectionCaptureHeight = 512;
 let injectionNavigationId = 0;
 let injectionRequestedByUser = false;
+const allyMarkers = new AllyMarkers({ BrowserWindow });
+const hookUnloader = new HookUnloader(spawn);
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
@@ -118,6 +127,7 @@ function loadSettings() {
       mapZoom: normalizeMapZoom(saved.mapZoom),
       overlayAnchor: normalizeOverlayAnchor(saved.overlayAnchor),
       overlayMode: normalizeOverlayMode(saved.overlayMode),
+      allyMarkers: Boolean(saved.allyMarkers),
       injectionWarningAccepted: Boolean(saved.injectionWarningAccepted),
       injectionAutoStartAllowed: Boolean(saved.injectionAutoStartAllowed),
       keyBindings: normalizeKeyBindings(saved),
@@ -133,6 +143,7 @@ function loadSettings() {
       launchWithStormworks: false,
       autoExitOnStormworksExit: false,
       overlayMode: 'safe',
+      allyMarkers: false,
       injectionWarningAccepted: false,
       injectionAutoStartAllowed: false,
       overlayAnchor: 'bottom-left', keyBindings: { ...defaultKeyBindings },
@@ -224,6 +235,7 @@ function saveSettings(settings) {
     mapZoom: normalizeMapZoom(settings.mapZoom ?? existing.mapZoom),
     overlayAnchor: normalizeOverlayAnchor(settings.overlayAnchor ?? existing.overlayAnchor),
     overlayMode: normalizeOverlayMode(settings.overlayMode ?? existing.overlayMode),
+    allyMarkers: Boolean(settings.allyMarkers ?? existing.allyMarkers),
     injectionWarningAccepted: Boolean(settings.injectionWarningAccepted ?? existing.injectionWarningAccepted),
     injectionAutoStartAllowed: Boolean(settings.injectionAutoStartAllowed ?? existing.injectionAutoStartAllowed),
     keyBindings: normalizeKeyBindings({ ...existing, ...settings }),
@@ -245,6 +257,34 @@ function nativeResourcePath(name) {
 
 function injectorPath() { return nativeResourcePath('WebMapOverlayInjector.exe'); }
 function hookDllPath() { return nativeResourcePath('WebMapOverlayHook.dll'); }
+
+// 味方の印は、通常オーバーレイでは透明ウィンドウに、ゲーム内描画では地図と同じくゲームの画面に描く。
+// 状態が変わりうる所から何度呼んでもよい。
+function syncAllyMarkers() {
+  const running = Boolean(overlaySettings) && !isQuitting;
+  const ingame = overlayMode === 'injection';
+  allyMarkers.sync({
+    enabled: running && Boolean(overlaySettings.allyMarkers),
+    pid: stormworksWindowAvailable && (!ingame || lastInjectedPid === currentStormworksPid) ? currentStormworksPid : 0,
+    stream: running && currentHostUserName && overlaySettings.userName ? {
+      url: overlaySettings.url || defaultUrl,
+      hostUserName: currentHostUserName,
+      userName: ownDisplayName,
+      steamId: String(overlaySettings.userName),
+    } : null,
+    rect: lastGameClientRect,
+    // 透明ウィンドウはほかのアプリの上に浮くので、ゲームが前面のときだけ出す。ゲーム内描画は地図と同じく常に出す。
+    visible: overlayVisible && (ingame || gameActive),
+    ingame: ingame ? { writerPath: nativeResourcePath('WebMapOverlayWriter.dll'), scale: gameDisplayScale() } : null,
+  });
+}
+
+// ゲームがある画面の表示倍率。ゲームの中では Windows が拡大しないので、印を大きく作る。
+function gameDisplayScale() {
+  if (!lastGameClientRect) return 1;
+  const { left, top, right, bottom } = lastGameClientRect;
+  return screen.getDisplayMatching({ x: left, y: top, width: right - left, height: bottom - top }).scaleFactor;
+}
 
 function activeOverlayContents() {
   const window = overlayMode === 'injection' ? injectionOverlayWindow : overlayWindow;
@@ -467,6 +507,8 @@ function keepOverlayAboveGame(force = false) {
   if (!force && now - lastOverlayRaiseAt < 500) return;
   try {
     // Stormworksが後から自身を前面へ移動しても、フォーカスを奪わず重なり順だけ戻す。
+    // 印の窓は画面全体を覆う。繰り返し重ね直すとゲームのマウス操作に響くおそれがあるので、出し直すときだけにする。
+    if (force) allyMarkers.raise();
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
     overlayWindow.moveTop();
     lastOverlayRaiseAt = now;
@@ -591,6 +633,7 @@ async function refreshOverlayHost() {
       return;
     }
     const online = ownPlayers.find((player) => player.is_online);
+    if (online) ownDisplayName = String(online.user_name || '');
     if (!online) {
       currentHostUserName = '';
       overlayDiagnostics = { ...overlayDiagnostics, apiStatus: '未接続（オフライン）', updatedAt: Date.now() };
@@ -673,8 +716,50 @@ function scheduleInjectionAttempt(delay = 0) {
   }, Math.max(0, delay));
 }
 
+// ゲームに読み込んだ描画用の DLL を外す。安全に外せないときは、何も描かない状態でゲームの終了まで残る。
+async function unloadInjectedHook(pid) {
+  const executable = injectorPath();
+  const hook = hookDllPath();
+  try {
+    assertNoSymlinkPath(executable);
+    assertNoSymlinkPath(hook);
+  } catch (error) {
+    console.error(`hook unload failed: ${error.message}`);
+    setInjectionStatus('DLL未確認');
+    return;
+  }
+  const result = await hookUnloader.unload(executable, pid, hook);
+  if (result !== 'removed' && !overlaySettings && !isQuitting) {
+    setInjectionStatus(result === 'remains' ? 'DLL残留' : 'DLL未確認', '描画用のDLLは、Stormworksを終了すると外れます。');
+  }
+}
+
+function unloadFromGame() {
+  // 終了するときは、読み込みの完了を待てない。取り外しは、読み込みが終わるまで注入部品の中で待つ。
+  // 前に終了したゲームの記録が残っていることもあるので、覚えているゲームはすべて外す。
+  const pids = new Set([lastInjectedPid, leftoverHookPid, isQuitting ? injectingPid : 0]);
+  lastInjectedPid = 0;
+  leftoverHookPid = 0;
+  for (const pid of pids) if (pid) void unloadInjectedHook(pid);
+}
+
+function finishInjection(detail) {
+  setInjectionStatus('注入済み', detail);
+  if (injectionRequestedByUser) {
+    injectionRequestedByUser = false;
+    const saved = saveSettings({ ...loadSettings(), overlayMode: 'injection', injectionWarningAccepted: true, injectionAutoStartAllowed: true });
+    overlaySettings = { ...overlaySettings, ...saved, overlayMode: 'injection' };
+  }
+  updateInjectionControl(injectionRenderAllowed());
+}
+
 async function attemptInjection() {
-  if (overlayMode !== 'injection' || !overlaySettings || isQuitting || injectionAttemptInFlight) return;
+  if (overlayMode !== 'injection' || !overlaySettings || isQuitting || injectingPid) return;
+  if (hookUnloader.running) {
+    await hookUnloader.running;
+    scheduleInjectionAttempt();
+    return;
+  }
   if (!currentStormworksPid) {
     setInjectionStatus('待機中', 'Stormworksの起動を待っています');
     scheduleInjectionAttempt(1000);
@@ -685,8 +770,7 @@ async function attemptInjection() {
     return;
   }
   if (lastInjectedPid === currentStormworksPid) {
-    setInjectionStatus('注入済み', 'このStormworksプロセスでは既に注入済みです');
-    updateInjectionControl(injectionRenderAllowed());
+    finishInjection('このStormworksプロセスでは既に注入済みです');
     return;
   }
   const executable = injectorPath();
@@ -696,12 +780,13 @@ async function attemptInjection() {
     return;
   }
   const targetPid = currentStormworksPid;
-  injectionAttemptInFlight = true;
+  injectingPid = targetPid;
   setInjectionStatus('注入中', 'StormworksへDLLを読み込んでいます');
   // DLLを読み込むだけでは描画フックは有効にならない。明示的に初期化エクスポートを呼び出す。
   assertNoSymlinkPath(executable);
   assertNoSymlinkPath(hook);
-  const child = spawn(executable, [String(targetPid), hook, 'WmoInitializeHook'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // detached: 読み込みの途中でアプリが終了しても、注入部品を道連れで止めない。
+  const child = spawn(executable, [String(targetPid), hook, 'WmoInitializeHook'], { windowsHide: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let errorOutput = '';
   child.stdout.on('data', (chunk) => { output += chunk.toString(); });
@@ -714,7 +799,15 @@ async function attemptInjection() {
     child.once('close', () => resolve());
   });
   const code = child.exitCode;
-  injectionAttemptInFlight = false;
+  injectingPid = 0;
+  // 読み込んでいる間に停止されたときは、読み込んだものを残さない。
+  if (mayRemainAfter(code) && (overlayMode !== 'injection' || !overlaySettings || isQuitting)) {
+    void unloadInjectedHook(targetPid);
+    return;
+  }
+  // 今は描けない状態でも、読み込んだことは覚えておく（停止するときに外すため）。
+  if (code === 0) lastInjectedPid = targetPid;
+  else if (mayRemainAfter(code)) leftoverHookPid = targetPid;
   if (overlayMode !== 'injection' || !overlaySettings
     || currentStormworksPid !== targetPid || !stormworksWindowAvailable) {
     if (overlayMode === 'injection' && overlaySettings && currentStormworksPid && stormworksWindowAvailable
@@ -722,14 +815,7 @@ async function attemptInjection() {
     return;
   }
   if (code === 0) {
-    lastInjectedPid = targetPid;
-    setInjectionStatus('注入済み', output.trim() || 'DLLを読み込みました');
-    if (injectionRequestedByUser) {
-      const saved = saveSettings({ ...loadSettings(), overlayMode: 'injection', injectionWarningAccepted: true, injectionAutoStartAllowed: true });
-      overlaySettings = { ...overlaySettings, ...saved, overlayMode: 'injection' };
-    }
-    updateInjectionControl(injectionRenderAllowed());
-    if (currentStormworksPid !== targetPid) scheduleInjectionAttempt(250);
+    finishInjection(output.trim() || 'DLLを読み込みました');
     return;
   }
   const stableByCode = {
@@ -860,7 +946,8 @@ function createOverlay(settings, requestedMode = normalizeOverlayMode(settings?.
     // WebMap は映像表示専用。ページ側に音声要素が追加されてもゲーム中に再生しない。
     overlayWindow.webContents.setAudioMuted(true);
     overlayWindow.setOpacity(overlayOpacity);
-    overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+    // forward は付けない。PC全体のマウスの動きがこのプロセスを通るようになり、ゲームの視点が乱れる。
+    overlayWindow.setIgnoreMouseEvents(true);
     overlayWindow.webContents.on('did-finish-load', () => {
       overlayPageReady = true;
       blankOverlayCount = 0;
@@ -1020,6 +1107,8 @@ function startWindowTracker() {
           }
           scheduleInjectionAttempt();
         }
+      } else if (trackerStatus?.type === 'client') {
+        lastGameClientRect = trackerStatus;
       } else if (trackerStatus?.type === 'none') {
         trackerRestartAttempts = 0;
         setStormworksState('tracker:none', false, false, trackerStatus.pid);
@@ -1032,6 +1121,7 @@ function startWindowTracker() {
         trackerRestartAttempts = 0;
         setStormworksState('tracker:exited', false, false, 0);
         lastInjectedPid = 0;
+        leftoverHookPid = 0;
         if (injectionMonitorTimer) {
           clearTimeout(injectionMonitorTimer);
           injectionMonitorTimer = null;
@@ -1116,6 +1206,8 @@ function startWindowTracker() {
         console.log(`MiniMap opacity: ${Math.round(overlayOpacity * 100)}%`);
       }
     }
+    // 位置の行は約0.1秒ごとに届くので、設定・接続先・前面の変化もここで反映される。
+    if (lines.length > 0) syncAllyMarkers();
   });
   const restartTracker = (detail) => {
     if (trackerProcess !== spawnedTracker) return;
@@ -1130,6 +1222,7 @@ function startWindowTracker() {
       clearTimeout(injectionMonitorTimer);
       injectionMonitorTimer = null;
     }
+    syncAllyMarkers();
     if (!overlaySettings || isQuitting) return;
     hideOverlay('tracker-unavailable', detail);
     if (overlayMode === 'injection') setInjectionStatus('待機中', 'Stormworksの前面状態を確認できません');
@@ -1192,7 +1285,6 @@ function stopOverlay() {
   overlaySettings = null;
   currentHostUserName = '';
   setStormworksState('lifecycle:stop', false, false, 0);
-  lastInjectedPid = 0;
   stormworksSeenInCurrentSession = false;
   if (trackerProcess) {
     trackerProcess.kill();
@@ -1213,10 +1305,13 @@ function stopOverlay() {
   injectionPageReady = false;
   injectionRequestedByUser = false;
   lastGameRect = null;
+  lastGameClientRect = null;
   overlayVisible = true;
+  syncAllyMarkers();
   overlayMode = 'safe';
   injectionNativeReady = false;
   overlayDiagnostics = { displayReason: 'stopped', apiStatus: '未確認', detail: '', updatedAt: Date.now() };
+  unloadFromGame();
   return true;
 }
 
@@ -1744,6 +1839,7 @@ ipcMain.handle('overlay-diagnostics', () => ({
   opacityPercent: Math.round(overlayOpacity * 100),
   overlaySizePercent: Math.round(overlayRatio * 100),
   mapZoom: overlayMapZoom,
+  allyMarkers: allyMarkers.status,
   ...overlayDiagnostics,
 }));
 
@@ -1797,10 +1893,12 @@ if (hasSingleInstanceLock) {
 app.on('before-quit', () => {
   isQuitting = true;
   if (updateCheckTimer) clearInterval(updateCheckTimer);
+  allyMarkers.stop();
   if (trackerProcess) trackerProcess.kill();
   if (injectionNativeReady) {
     try { nativeBridge.reset(); } catch (error) { console.error(`before-quit control reset failed: ${error.message}`); }
   }
+  unloadFromGame();
   if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.destroy();
   if (injectionOverlayWindow && !injectionOverlayWindow.isDestroyed()) injectionOverlayWindow.destroy();
 });

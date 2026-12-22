@@ -9,6 +9,8 @@ const appPaths = Object.freeze({
   preload: path.join(appRoot, 'src', 'preload.js'),
   config: path.join(appRoot, 'src', 'renderer', 'config.html'),
   keybindings: path.join(appRoot, 'src', 'renderer', 'keybindings.html'),
+  markers: path.join(appRoot, 'src', 'renderer', 'markers.html'),
+  markersPreload: path.join(appRoot, 'src', 'markers-preload.js'),
   readme: path.join(appRoot, 'README.txt'),
   licenses: path.join(appRoot, 'LICENSES.txt'),
   nativeBuild: path.join(appRoot, 'native', 'build', 'Release'),

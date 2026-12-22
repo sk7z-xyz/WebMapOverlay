@@ -185,6 +185,31 @@
     background: #f4f5f7;
     color: var(--muted);
   }
+  .feature-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 7px;
+    align-items: center;
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  .feature-option input { width: auto; margin: 0; }
+  .feature-option label { margin: 0; color: var(--text); font-size: 12px; line-height: 1.4; cursor: pointer; }
+  .feature-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--panel-hover);
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+  .feature-note { grid-column: 2; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .feature-note p { margin: 0 0 2px; }
   .mode-hint { margin: 5px 1px 0; color: var(--muted); font-size: 11px; }
   .overlay-action { margin: 2px 0 8px; }
   .overlay-action button {
@@ -302,6 +327,15 @@
       </div>
       <p id="modeDescription" class="mode-description"></p>
       <p id="modeHint" class="mode-hint" hidden>方式を切り替えるには、一度オーバーレイを終了してください。</p>
+      <div class="feature-option">
+        <input id="allyMarkers" type="checkbox" aria-describedby="allyMarkersNote">
+        <label for="allyMarkers">味方の位置・HPとスポットをゲーム画面に表示<span class="feature-badge">試験版</span></label>
+        <div id="allyMarkersNote" class="feature-note">
+          <p>排他フルスクリーンでは「ゲーム内描画」のときだけ表示されます。</p>
+          <p>ゲーム内のメモリを読み取ります（書き換えはしません）。</p>
+          <p>ゲームのバージョンアップで、正しく表示されなくなる可能性があります。</p>
+        </div>
+      </div>
     </section>
 
     <section class="section" aria-labelledby="startupTitle">
@@ -326,6 +360,7 @@
       <div class="diagnostic-line"><span>接続先</span><strong id="apiState">未確認</strong></div>
       <div class="diagnostic-line"><span>マップサイズ / ズーム</span><strong><span id="mapSizeState">30%</span> / <span id="mapZoomState">0.1</span></strong></div>
       <div class="diagnostic-line"><span>透明度</span><strong id="opacityState">90%</strong></div>
+      <div class="diagnostic-line"><span>味方の位置</span><strong id="allyMarkerState">オフ</strong></div>
       </div>
       <div class="sr-only" aria-live="polite">描画方式: <span id="modeState">通常オーバーレイ（安全）</span>、方式の状態: <span id="injectionState">停止</span></div>
     </section>
@@ -345,6 +380,7 @@
   const status = document.getElementById('status');
   const developerMode = document.getElementById('developerMode');
   const autoConnect = document.getElementById('autoConnect');
+  const allyMarkers = document.getElementById('allyMarkers');
   const launchWithStormworks = document.getElementById('launchWithStormworks');
   const autoExitOnStormworksExit = document.getElementById('autoExitOnStormworksExit');
   const hardwareAcceleration = document.getElementById('hardwareAcceleration');
@@ -375,6 +411,7 @@
       userName: user.value,
       developerMode: developerMode.checked,
       autoConnect: autoConnect.checked,
+      allyMarkers: allyMarkers.checked,
       launchWithStormworks: launchWithStormworks.checked,
       autoExitOnStormworksExit: autoExitOnStormworksExit.checked,
       hardwareAcceleration: hardwareAcceleration.checked,
@@ -435,7 +472,10 @@
       return info.gameActive ? 'StormWorks がアクティブ' : 'StormWorks が非アクティブ';
     }
     function displayStateLabel(info) {
-      if (!info.running || info.displayReason === 'stopped') return '停止中';
+      if (!info.running || info.displayReason === 'stopped') {
+        if (info.injectionStatus === 'DLL残留') return '停止中（DLLを外すにはゲームの再起動が必要）';
+        return info.injectionStatus === 'DLL未確認' ? '停止中（DLLが残っている可能性あり。ゲームの再起動で外れます）' : '停止中';
+      }
       if (info.mode === 'injection' && info.injectionStatus === '注入中') return '非表示（ゲーム内描画を開始中）';
       if (info.mode === 'injection' && info.injectionStatus === '失敗') return '非表示（ゲーム内描画の開始に失敗）';
       if (info.mode === 'injection' && info.injectionStatus === '休止') return '非表示（ゲーム内描画は休止中）';
@@ -483,6 +523,22 @@
           return `非表示（${stormworksState} | 状態確認中）`;
       }
     }
+    function allyMarkerLabel(info) {
+      const marker = info.allyMarkers || { state: 'off', count: 0 };
+      return {
+        off: 'オフ',
+        waiting: '待機中',
+        paused: info.mode === 'injection' ? '非表示中' : 'Stormworksが前面にありません',
+        connecting: 'WebMapに接続中',
+        'no-camera': 'ワールドに入るのを待っています',
+        'no-access': 'ゲームの情報を読めません',
+        'no-hook': 'ゲームの再起動が必要です',
+        'no-team': '自分のチームが不明（ビークルに乗ると表示します）',
+        unsupported: 'このゲームのバージョンには未対応',
+        error: 'エラーが発生しました',
+        running: `表示中（味方 ${marker.count} 人）`,
+      }[marker.state] || '待機中';
+    }
     async function refreshDiagnostics() {
       const info = await window.overlay.diagnostics();
       displayState.textContent = displayStateLabel(info);
@@ -494,6 +550,7 @@
       const zoom = Number(info.mapZoom);
       mapZoomState.textContent = Number.isFinite(zoom) ? String(Number(zoom.toFixed(3))) : '0.1';
       opacityState.textContent = `${info.opacityPercent ?? 90}%`;
+      document.getElementById('allyMarkerState').textContent = allyMarkerLabel(info);
     }
     function setOptions(select, items, placeholder) {
       select.replaceChildren(new Option(placeholder, ''));
@@ -556,6 +613,7 @@
       url.value = saved.url || defaultUrl;
       developerMode.checked = Boolean(saved.developerMode);
       autoConnect.checked = Boolean(saved.autoConnect);
+      allyMarkers.checked = Boolean(saved.allyMarkers);
       autoExitOnStormworksExit.checked = Boolean(saved.autoExitOnStormworksExit);
       hardwareAcceleration.checked = Boolean(saved.hardwareAcceleration);
       const stormworksLaunch = await window.overlay.stormworksLaunchStatus();
@@ -579,6 +637,7 @@
     })();
     developerMode.addEventListener('change', async () => { updateDeveloperMode(); saved = await window.overlay.saveSettings(current()); });
     autoConnect.addEventListener('change', async () => { saved = await window.overlay.saveSettings(current()); });
+    allyMarkers.addEventListener('change', async () => { saved = await window.overlay.saveSettings(current()); });
     autoExitOnStormworksExit.addEventListener('change', async () => { saved = await window.overlay.saveSettings(current()); });
     hardwareAcceleration.addEventListener('change', async () => {
       saved = await window.overlay.saveSettings(current());

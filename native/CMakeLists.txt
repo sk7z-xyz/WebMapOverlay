@@ -98,6 +98,35 @@ set_target_properties(WebMapOverlaySharedFrameDiagnostic PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${NATIVE_OUTPUT_DIR}"
   LIBRARY_OUTPUT_DIRECTORY "${NATIVE_OUTPUT_DIR}")
 
+# Runs the real writer and hook code in one process and checks the drawn pixels.
+add_executable(WebMapOverlayMarkersTest EXCLUDE_FROM_ALL
+  markers-test/WebMapOverlayMarkersTest.cpp markers-test/HookUnderTest.cpp ${MINHOOK_SOURCES})
+target_include_directories(WebMapOverlayMarkersTest PRIVATE
+  ${NATIVE_INCLUDE_DIR}
+  ${MINHOOK_INCLUDE_DIR}
+  ${MINHOOK_ROOT})
+target_compile_definitions(WebMapOverlayMarkersTest PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_link_libraries(WebMapOverlayMarkersTest PRIVATE opengl32 gdi32 user32)
+set_target_properties(WebMapOverlayMarkersTest PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${NATIVE_OUTPUT_DIR}")
+
+# Loads and unloads the hook again and again while another thread draws. Uses its own shared memory names.
+add_library(WebMapOverlayHookForTest SHARED EXCLUDE_FROM_ALL markers-test/HookForTest.cpp ${MINHOOK_SOURCES})
+target_include_directories(WebMapOverlayHookForTest PRIVATE ${NATIVE_INCLUDE_DIR} ${MINHOOK_INCLUDE_DIR} ${MINHOOK_ROOT})
+target_compile_definitions(WebMapOverlayHookForTest PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_link_libraries(WebMapOverlayHookForTest PRIVATE opengl32)
+add_executable(WebMapOverlayUnloadTest EXCLUDE_FROM_ALL markers-test/WebMapOverlayUnloadTest.cpp ${MINHOOK_SOURCES})
+target_include_directories(WebMapOverlayUnloadTest PRIVATE ${MINHOOK_INCLUDE_DIR} ${MINHOOK_ROOT})
+target_compile_definitions(WebMapOverlayUnloadTest PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_link_libraries(WebMapOverlayUnloadTest PRIVATE opengl32 gdi32 user32)
+add_executable(WebMapOverlayInjectorForTest EXCLUDE_FROM_ALL injector/WebMapOverlayInjector.cpp)
+target_compile_definitions(WebMapOverlayInjectorForTest PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+  WEBMAP_OVERLAY_TARGET_PROCESS=L"WebMapOverlayUnloadTest.exe")
+add_dependencies(WebMapOverlayUnloadTest WebMapOverlayHookForTest WebMapOverlayInjectorForTest)
+set_target_properties(WebMapOverlayHookForTest WebMapOverlayUnloadTest WebMapOverlayInjectorForTest PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${NATIVE_OUTPUT_DIR}"
+  LIBRARY_OUTPUT_DIRECTORY "${NATIVE_OUTPUT_DIR}")
+
 add_custom_target(WebMapOverlayNativeLicense ALL
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/build/$<CONFIG>"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different

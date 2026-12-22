@@ -1,5 +1,7 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <GL/gl.h>
+#include <cmath>
 #include <cstdint>
 #include "../include/WebMapOverlayShared.h"
 #include "MinHook.h"
@@ -34,6 +36,12 @@
 #ifndef GL_ONE_MINUS_CONSTANT_ALPHA
 #define GL_ONE_MINUS_CONSTANT_ALPHA 0x8004
 #endif
+#ifndef GL_BLEND_DST_ALPHA
+#define GL_BLEND_DST_ALPHA 0x80CA
+#endif
+#ifndef GL_BLEND_SRC_ALPHA
+#define GL_BLEND_SRC_ALPHA 0x80CB
+#endif
 #ifndef GL_DRAW_BUFFER
 #define GL_DRAW_BUFFER 0x0C01
 #endif
@@ -54,6 +62,7 @@ using GlUseProgram = void(APIENTRY*)(GLuint);
 using GlActiveTexture = void(APIENTRY*)(GLenum);
 using GlBindTexture = void(APIENTRY*)(GLenum, GLuint);
 using GlGenTextures = void(APIENTRY*)(GLsizei, GLuint*);
+using GlDeleteTextures = void(APIENTRY*)(GLsizei, const GLuint*);
 using GlTexParameteri = void(APIENTRY*)(GLenum, GLenum, GLint);
 using GlTexEnvi = void(APIENTRY*)(GLenum, GLenum, GLint);
 using GlTexImage2D = void(APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
@@ -61,6 +70,7 @@ using GlTexSubImage2D = void(APIENTRY*)(GLenum, GLint, GLint, GLint, GLsizei, GL
 using GlEnable = void(APIENTRY*)(GLenum);
 using GlDisable = void(APIENTRY*)(GLenum);
 using GlBlendFunc = void(APIENTRY*)(GLenum, GLenum);
+using GlBlendFuncSeparate = void(APIENTRY*)(GLenum, GLenum, GLenum, GLenum);
 using GlBlendColor = void(APIENTRY*)(GLfloat, GLfloat, GLfloat, GLfloat);
 using GlDepthMask = void(APIENTRY*)(GLboolean);
 using GlColor4f = void(APIENTRY*)(GLfloat, GLfloat, GLfloat, GLfloat);
@@ -78,7 +88,12 @@ using GlTexCoord2f = void(APIENTRY*)(GLfloat, GLfloat);
 using GlVertex2f = void(APIENTRY*)(GLfloat, GLfloat);
 using GlBindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
 
+// 0 not installed, 1 installing, 2 drawing, 3 hook disabled, 4 releasing before the shutdown,
+// 5 installed but idle because another program has hooked the function after us, -1 failed
 static volatile LONG g_state = 0;
+static volatile LONG g_inFlight = 0;   // calls that are inside HookedSwapBuffers
+static volatile LONG g_glReleased = 0;
+static uint8_t g_patchedBytes[12]{};   // the code around g_target right after we hooked it
 static LPVOID g_target = nullptr;
 static WglSwapBuffers g_originalSwapBuffers = nullptr;
 static HANDLE g_frameMapping = nullptr;
@@ -102,6 +117,10 @@ struct ContextTexture {
 constexpr uint32_t kMaxContextTextures = 8;
 static ContextTexture g_contextTextures[kMaxContextTextures]{};
 
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+#include "../hook/WebMapOverlayMarkers.h"
+#endif
+
 struct SavedGlState {
     GLint currentProgram = 0;
     GLint activeTexture = GL_TEXTURE0;
@@ -112,6 +131,8 @@ struct SavedGlState {
     GLint scissorBox[4]{};
     GLint blendSource = GL_ONE;
     GLint blendDestination = GL_ZERO;
+    GLint blendSourceAlpha = GL_ONE;
+    GLint blendDestinationAlpha = GL_ZERO;
     GLint drawFramebuffer = 0;
     GLint drawBuffer = GL_BACK;
     GLint unit0TextureEnvMode = GL_MODULATE;
@@ -242,7 +263,7 @@ static ContextTexture* FindContextTexture(HGLRC context) {
 }
 
 static void RestoreGlState(const SavedGlState& saved, GlUseProgram useProgram, GlActiveTexture active, GlBindTexture bindTexture,
-    GlEnable enable, GlDisable disable, GlBlendFunc blendFunc, GlDepthMask depthMask, GlColor4f color,
+    GlEnable enable, GlDisable disable, GlBlendFunc blendFunc, GlBlendFuncSeparate blendFuncSeparate, GlDepthMask depthMask, GlColor4f color,
     GlBlendColor blendColor, GlColorMask colorMask, GlScissor scissor, GlMatrixMode matrixMode, GlViewport viewport,
     GlBindFramebuffer bindFramebuffer, GlTexEnvi texEnvi) {
     if (matrixMode) matrixMode(saved.matrixMode);
@@ -250,7 +271,9 @@ static void RestoreGlState(const SavedGlState& saved, GlUseProgram useProgram, G
     if (color) color(saved.color[0], saved.color[1], saved.color[2], saved.color[3]);
     if (blendColor) blendColor(saved.blendColor[0], saved.blendColor[1], saved.blendColor[2], saved.blendColor[3]);
     if (colorMask) colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
-    if (blendFunc) blendFunc(static_cast<GLenum>(saved.blendSource), static_cast<GLenum>(saved.blendDestination));
+    if (blendFuncSeparate) blendFuncSeparate(static_cast<GLenum>(saved.blendSource), static_cast<GLenum>(saved.blendDestination),
+        static_cast<GLenum>(saved.blendSourceAlpha), static_cast<GLenum>(saved.blendDestinationAlpha));
+    else if (blendFunc) blendFunc(static_cast<GLenum>(saved.blendSource), static_cast<GLenum>(saved.blendDestination));
     if (depthMask) depthMask(saved.depthMask);
     if (saved.blend) enable(GL_BLEND); else disable(GL_BLEND);
     if (saved.depth) enable(GL_DEPTH_TEST); else disable(GL_DEPTH_TEST);
@@ -287,6 +310,8 @@ static bool DrawStaticFrameImpl() {
     GlEnable enable = GetGlProc<GlEnable>("glEnable");
     GlDisable disable = GetGlProc<GlDisable>("glDisable");
     GlBlendFunc blendFunc = GetGlProc<GlBlendFunc>("glBlendFunc");
+    // Missing before OpenGL 1.4, where colour and alpha always share their factors.
+    GlBlendFuncSeparate blendFuncSeparate = GetGlProc<GlBlendFuncSeparate>("glBlendFuncSeparate");
     GlBlendColor blendColor = GetGlProc<GlBlendColor>("glBlendColor");
     GlDepthMask depthMask = GetGlProc<GlDepthMask>("glDepthMask");
     GlColor4f color = GetGlProc<GlColor4f>("glColor4f");
@@ -309,9 +334,18 @@ static bool DrawStaticFrameImpl() {
     if (!getCurrentContext()) return false;
 
     SharedControl control{};
-    if (!ReadControl(control) || !control.visible || !control.gameActive) return false;
-    ReadLatestFrame();
-    if (!g_frameReady || !g_frameWidth || !g_frameHeight) return false;
+    bool drawMap = ReadControl(control) && control.visible && control.gameActive;
+    if (drawMap) {
+        ReadLatestFrame();
+        drawMap = g_frameReady && g_frameWidth && g_frameHeight;
+    }
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+    // The markers do not depend on the map being ready.
+    const bool drawMarkers = PrepareMarkers();
+#else
+    const bool drawMarkers = false;
+#endif
+    if (!drawMap && !drawMarkers) return false;
 
     SavedGlState saved{};
     bool activeSaved = false;
@@ -331,6 +365,10 @@ static bool DrawStaticFrameImpl() {
         getInt(GL_SCISSOR_BOX, saved.scissorBox);
         getInt(GL_BLEND_SRC, &saved.blendSource);
         getInt(GL_BLEND_DST, &saved.blendDestination);
+        if (blendFuncSeparate) {
+            getInt(GL_BLEND_SRC_ALPHA, &saved.blendSourceAlpha);
+            getInt(GL_BLEND_DST_ALPHA, &saved.blendDestinationAlpha);
+        }
         getBool(GL_BLEND, &saved.blend);
         getBool(GL_DEPTH_TEST, &saved.depth);
         getBool(GL_SCISSOR_TEST, &saved.scissor);
@@ -365,26 +403,30 @@ static bool DrawStaticFrameImpl() {
         stateSaved = true;
 
         HGLRC context = getCurrentContext();
-        ContextTexture* contextTexture = FindContextTexture(context);
-        if (!contextTexture) __leave;
+        GLuint mapTexture = 0;
         if (saved.changedFramebuffer) bindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         activeTexture(GL_TEXTURE0);
-        if (!contextTexture->texture) genTextures(1, &contextTexture->texture);
-        if (!contextTexture->texture) __leave;
-        bindTexture(GL_TEXTURE_2D, contextTexture->texture);
-        texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        bool sizeChanged = contextTexture->width != g_frameWidth || contextTexture->height != g_frameHeight;
-        if (sizeChanged) {
-            texImage(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(g_frameWidth), static_cast<GLsizei>(g_frameHeight),
-                0, GL_BGRA, GL_UNSIGNED_BYTE, g_frameCopy);
-            contextTexture->width = g_frameWidth;
-            contextTexture->height = g_frameHeight;
-            contextTexture->uploadedSequence = g_frameSequence;
-        } else if (contextTexture->uploadedSequence != g_frameSequence) {
-            texSubImage(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(g_frameWidth), static_cast<GLsizei>(g_frameHeight),
-                GL_BGRA, GL_UNSIGNED_BYTE, g_frameCopy);
-            contextTexture->uploadedSequence = g_frameSequence;
+        if (drawMap) {
+            ContextTexture* contextTexture = FindContextTexture(context);
+            if (!contextTexture) __leave;
+            if (!contextTexture->texture) genTextures(1, &contextTexture->texture);
+            if (!contextTexture->texture) __leave;
+            bindTexture(GL_TEXTURE_2D, contextTexture->texture);
+            texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            bool sizeChanged = contextTexture->width != g_frameWidth || contextTexture->height != g_frameHeight;
+            if (sizeChanged) {
+                texImage(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(g_frameWidth), static_cast<GLsizei>(g_frameHeight),
+                    0, GL_BGRA, GL_UNSIGNED_BYTE, g_frameCopy);
+                contextTexture->width = g_frameWidth;
+                contextTexture->height = g_frameHeight;
+                contextTexture->uploadedSequence = g_frameSequence;
+            } else if (contextTexture->uploadedSequence != g_frameSequence) {
+                texSubImage(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(g_frameWidth), static_cast<GLsizei>(g_frameHeight),
+                    GL_BGRA, GL_UNSIGNED_BYTE, g_frameCopy);
+                contextTexture->uploadedSequence = g_frameSequence;
+            }
+            mapTexture = contextTexture->texture;
         }
         if (useProgram && saved.currentProgram != 0) useProgram(0);
         enable(GL_TEXTURE_2D);
@@ -392,13 +434,6 @@ static bool DrawStaticFrameImpl() {
         disable(GL_SCISSOR_TEST);
         disable(GL_CULL_FACE);
         enable(GL_BLEND);
-#ifdef WEBMAP_OVERLAY_HOOK_FULL
-        const GLfloat opacity = control.opacity < 0.0f ? 0.0f : (control.opacity > 1.0f ? 1.0f : control.opacity);
-        blendColor(0.0f, 0.0f, 0.0f, opacity);
-        blendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
-#else
-        blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-#endif
         depthMask(GL_FALSE);
         colorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         color(1.0f, 1.0f, 1.0f, 1.0f);
@@ -419,37 +454,52 @@ static bool DrawStaticFrameImpl() {
         loadIdentity();
         ortho(saved.viewport[0], saved.viewport[0] + saved.viewport[2], saved.viewport[1],
             saved.viewport[1] + saved.viewport[3], -1.0, 1.0);
-        const GLfloat width = static_cast<GLfloat>(g_frameWidth);
-        const GLfloat height = static_cast<GLfloat>(g_frameHeight);
 #ifdef WEBMAP_OVERLAY_HOOK_FULL
-        const GLfloat minimumDimension = static_cast<GLfloat>(saved.viewport[2] < saved.viewport[3]
-            ? saved.viewport[2] : saved.viewport[3]);
-        const GLfloat ratio = control.ratio < 0.10f ? 0.10f : (control.ratio > 0.80f ? 0.80f : control.ratio);
-        const GLfloat size = minimumDimension * ratio < 160.0f
-            ? 160.0f : (minimumDimension * ratio > minimumDimension ? minimumDimension : minimumDimension * ratio);
-        const GLfloat margin = size * 0.075f > 16.0f ? size * 0.075f : 16.0f;
-        const bool right = control.anchor == static_cast<uint32_t>(OverlayAnchor::TopRight)
-            || control.anchor == static_cast<uint32_t>(OverlayAnchor::BottomRight);
-        const bool top = control.anchor == static_cast<uint32_t>(OverlayAnchor::TopLeft)
-            || control.anchor == static_cast<uint32_t>(OverlayAnchor::TopRight);
-        const GLfloat left = right ? static_cast<GLfloat>(saved.viewport[0] + saved.viewport[2]) - margin - size
-            : static_cast<GLfloat>(saved.viewport[0]) + margin;
-        const GLfloat bottom = top ? static_cast<GLfloat>(saved.viewport[1] + saved.viewport[3]) - margin - size
-            : static_cast<GLfloat>(saved.viewport[1]) + margin;
-        color(1.0f, 1.0f, 1.0f, 1.0f);
-#else
-        const GLfloat size = (saved.viewport[2] < 256 || saved.viewport[3] < 256)
-            ? static_cast<GLfloat>(saved.viewport[2] < saved.viewport[3] ? saved.viewport[2] : saved.viewport[3])
-            : 256.0f;
-        const GLfloat left = static_cast<GLfloat>(saved.viewport[0]);
-        const GLfloat bottom = static_cast<GLfloat>(saved.viewport[1]);
+        // Markers first, so that the map stays in front.
+        if (drawMarkers) {
+            const MarkerGl markerGl{ genTextures, bindTexture, texParameteri, texImage, texSubImage, blendFunc, color, begin, end, texCoord, vertex };
+            DrawMarkers(markerGl, context, saved.viewport);
+        }
 #endif
-        begin(GL_QUADS);
-        texCoord(0.0f, 1.0f); vertex(left, bottom);
-        texCoord(1.0f, 1.0f); vertex(left + size, bottom);
-        texCoord(1.0f, 0.0f); vertex(left + size, bottom + size);
-        texCoord(0.0f, 0.0f); vertex(left, bottom + size);
-        end();
+        if (drawMap) {
+            bindTexture(GL_TEXTURE_2D, mapTexture);
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+            const GLfloat opacity = control.opacity < 0.0f ? 0.0f : (control.opacity > 1.0f ? 1.0f : control.opacity);
+            blendColor(0.0f, 0.0f, 0.0f, opacity);
+            blendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+#else
+            blendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+#endif
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+            const GLfloat minimumDimension = static_cast<GLfloat>(saved.viewport[2] < saved.viewport[3]
+                ? saved.viewport[2] : saved.viewport[3]);
+            const GLfloat ratio = control.ratio < 0.10f ? 0.10f : (control.ratio > 0.80f ? 0.80f : control.ratio);
+            const GLfloat size = minimumDimension * ratio < 160.0f
+                ? 160.0f : (minimumDimension * ratio > minimumDimension ? minimumDimension : minimumDimension * ratio);
+            const GLfloat margin = size * 0.075f > 16.0f ? size * 0.075f : 16.0f;
+            const bool right = control.anchor == static_cast<uint32_t>(OverlayAnchor::TopRight)
+                || control.anchor == static_cast<uint32_t>(OverlayAnchor::BottomRight);
+            const bool top = control.anchor == static_cast<uint32_t>(OverlayAnchor::TopLeft)
+                || control.anchor == static_cast<uint32_t>(OverlayAnchor::TopRight);
+            const GLfloat left = right ? static_cast<GLfloat>(saved.viewport[0] + saved.viewport[2]) - margin - size
+                : static_cast<GLfloat>(saved.viewport[0]) + margin;
+            const GLfloat bottom = top ? static_cast<GLfloat>(saved.viewport[1] + saved.viewport[3]) - margin - size
+                : static_cast<GLfloat>(saved.viewport[1]) + margin;
+            color(1.0f, 1.0f, 1.0f, 1.0f);
+#else
+            const GLfloat size = (saved.viewport[2] < 256 || saved.viewport[3] < 256)
+                ? static_cast<GLfloat>(saved.viewport[2] < saved.viewport[3] ? saved.viewport[2] : saved.viewport[3])
+                : 256.0f;
+            const GLfloat left = static_cast<GLfloat>(saved.viewport[0]);
+            const GLfloat bottom = static_cast<GLfloat>(saved.viewport[1]);
+#endif
+            begin(GL_QUADS);
+            texCoord(0.0f, 1.0f); vertex(left, bottom);
+            texCoord(1.0f, 1.0f); vertex(left + size, bottom);
+            texCoord(1.0f, 0.0f); vertex(left + size, bottom + size);
+            texCoord(0.0f, 0.0f); vertex(left, bottom + size);
+            end();
+        }
         popMatrix();
         modelviewPushed = false;
         matrixMode(GL_PROJECTION);
@@ -466,7 +516,7 @@ static bool DrawStaticFrameImpl() {
             popMatrix();
         }
         if (stateSaved) {
-            RestoreGlState(saved, useProgram, activeTexture, bindTexture, enable, disable, blendFunc, depthMask, color, blendColor,
+            RestoreGlState(saved, useProgram, activeTexture, bindTexture, enable, disable, blendFunc, blendFuncSeparate, depthMask, color, blendColor,
                 colorMask, scissor, matrixMode, GetGlProc<GlViewport>("glViewport"), bindFramebuffer, texEnvi);
         } else if (activeChanged && activeSaved) {
             activeTexture(static_cast<GLenum>(saved.activeTexture));
@@ -483,21 +533,61 @@ static bool DrawStaticFrame() {
     }
 }
 
-static BOOL WINAPI HookedSwapBuffers(HDC dc) {
-    if (InterlockedCompareExchange(&g_state, 0, 0) == 2) {
-        EnterCriticalSection(&g_frameLock);
-        DrawStaticFrame();
-        LeaveCriticalSection(&g_frameLock);
+// The textures belong to the context of the game, so only its render thread can delete them.
+static void ReleaseGlObjects() {
+    WglGetCurrentContext getCurrentContext = GetGlProc<WglGetCurrentContext>("wglGetCurrentContext");
+    GlDeleteTextures deleteTextures = GetGlProc<GlDeleteTextures>("glDeleteTextures");
+    HGLRC context = getCurrentContext ? getCurrentContext() : nullptr;
+    if (!context || !deleteTextures) return;
+    for (ContextTexture& item : g_contextTextures) {
+        if (item.context != context) continue;
+        if (item.texture) deleteTextures(1, &item.texture);
+        item = ContextTexture{};
     }
-    return g_originalSwapBuffers ? g_originalSwapBuffers(dc) : FALSE;
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+    for (MarkerContextTexture& item : g_markerTextures) {
+        if (item.context != context) continue;
+        if (item.texture) deleteTextures(1, &item.texture);
+        item = MarkerContextTexture{};
+    }
+#endif
 }
+
+#ifndef WEBMAP_OVERLAY_TEST_BEFORE_RETURN
+#define WEBMAP_OVERLAY_TEST_BEFORE_RETURN()
+#endif
+
+static BOOL WINAPI HookedSwapBuffers(HDC dc) {
+    InterlockedIncrement(&g_inFlight);
+    const LONG state = InterlockedCompareExchange(&g_state, 0, 0);
+    if (state == 2 || state == 4) {
+        EnterCriticalSection(&g_frameLock);
+        if (state == 2) DrawStaticFrame();
+        else ReleaseGlObjects();
+        LeaveCriticalSection(&g_frameLock);
+        if (state == 4) InterlockedExchange(&g_glReleased, 1);
+    }
+    const BOOL result = g_originalSwapBuffers ? g_originalSwapBuffers(dc) : FALSE;
+    InterlockedDecrement(&g_inFlight);
+    WEBMAP_OVERLAY_TEST_BEFORE_RETURN();
+    return result;
+}
+
+static uint8_t* PatchedCode() { return static_cast<uint8_t*>(g_target) - 5; } // MinHook may also use the 5 bytes above
+
+static void RememberPatchedCode() { CopyMemory(g_patchedBytes, PatchedCode(), sizeof(g_patchedBytes)); }
 
 extern "C" __declspec(dllexport) int WmoInitializeHook() {
     LONG state = InterlockedCompareExchange(&g_state, 0, 0);
     if (state == 2) return 1;
+    if (state == 5) {
+        InterlockedExchange(&g_state, 2);
+        return 1;
+    }
     if (state == 3 && g_target) {
         MH_STATUS resume = MH_EnableHook(g_target);
         if (resume == MH_OK || resume == MH_ERROR_ENABLED) {
+            RememberPatchedCode();
             InterlockedExchange(&g_state, 2);
             return 1;
         }
@@ -550,7 +640,114 @@ extern "C" __declspec(dllexport) int WmoInitializeHook() {
         InterlockedExchange(&g_state, -1);
         return 0;
     }
+    RememberPatchedCode();
     InterlockedExchange(&g_state, 2);
+    return 1;
+}
+
+static void ReleaseMemory() {
+    if (g_frameView) UnmapViewOfFile(g_frameView);
+    if (g_frameMapping) CloseHandle(g_frameMapping);
+    if (g_controlView) UnmapViewOfFile(g_controlView);
+    if (g_controlMapping) CloseHandle(g_controlMapping);
+    if (g_frameCopy) {
+        VirtualFree(g_frameCopy, 0, MEM_RELEASE);
+        DeleteCriticalSection(&g_frameLock);
+    }
+    g_frameView = nullptr;
+    g_frameMapping = nullptr;
+    g_controlView = nullptr;
+    g_controlMapping = nullptr;
+    g_frameCopy = nullptr;
+    g_frameReady = false;
+    g_frameSequence = 0;
+#ifdef WEBMAP_OVERLAY_HOOK_FULL
+    ReleaseMarkerMemory();
+#endif
+}
+
+// Call this only while nobody can enter the hook any more. A stopped thread that is neither in the
+// code of this DLL nor in a counted call can never come back, so one good look at each is enough.
+// Nothing here may allocate while a thread is stopped: it could own the lock of the heap.
+static bool AllThreadsHaveLeft() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&HookedSwapBuffers), &module)) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const DWORD size = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew)->OptionalHeader.SizeOfImage;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    bool left = Thread32First(snapshot, &entry) != FALSE;
+    while (left) {
+        if (entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId()) {
+            HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+            if (thread) {
+                if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                    CONTEXT context{};
+                    context.ContextFlags = CONTEXT_CONTROL;
+                    left = GetThreadContext(thread, &context) && context.Rip - base >= size
+                        && InterlockedCompareExchange(&g_inFlight, 0, 0) == 0;
+                    ResumeThread(thread);
+                } else {
+                    left = false;
+                }
+                DWORD code = STILL_ACTIVE;
+                if (!left && GetExitCodeThread(thread, &code) && code != STILL_ACTIVE) left = true; // it has ended
+                CloseHandle(thread);
+            } else {
+                left = GetLastError() == ERROR_INVALID_PARAMETER; // it has ended
+            }
+        }
+        if (left && !Thread32Next(snapshot, &entry)) {
+            left = GetLastError() == ERROR_NO_MORE_FILES;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return left;
+}
+
+// Removes the hook. 1: nothing in the game uses this DLL any more, FreeLibrary is safe.
+// 2: the DLL has to stay loaded, but it does not draw. WmoInitializeHook starts it again.
+extern "C" __declspec(dllexport) int WmoShutdownHook() {
+    LONG state = InterlockedCompareExchange(&g_state, 0, 0);
+    if (state == 0) return 1;
+    if (state == 1 || state == 4) return 2;
+    if (state == 2 || state == 5) {
+        InterlockedExchange(&g_glReleased, 0);
+        if (InterlockedCompareExchange(&g_state, 4, state) != state) return 2;
+        // A minimised game may not draw. Then the textures stay until the game ends.
+        for (int waited = 0; waited < 300 && !InterlockedCompareExchange(&g_glReleased, 0, 0); waited += 5) Sleep(5);
+        // If another program has hooked the function after us, it still jumps into this DLL.
+        if (memcmp(g_patchedBytes, PatchedCode(), sizeof(g_patchedBytes)) != 0) {
+            InterlockedExchange(&g_state, 5);
+            return 2;
+        }
+        const MH_STATUS status = MH_DisableHook(g_target);
+        if (status != MH_OK && status != MH_ERROR_DISABLED) {
+            InterlockedExchange(&g_state, 5);
+            return 2;
+        }
+        InterlockedExchange(&g_state, 3);
+    }
+    if (g_target) {
+        bool left = false;
+        const ULONGLONG startedAt = GetTickCount64();
+        while (!left && GetTickCount64() - startedAt < 2000) {
+            Sleep(10);
+            left = InterlockedCompareExchange(&g_inFlight, 0, 0) == 0 && AllThreadsHaveLeft();
+        }
+        if (!left) return 2;
+        MH_RemoveHook(g_target);
+        g_target = nullptr;
+        g_originalSwapBuffers = nullptr;
+    }
+    MH_Uninitialize();
+    ReleaseMemory();
+    InterlockedExchange(&g_state, 0);
     return 1;
 }
 
