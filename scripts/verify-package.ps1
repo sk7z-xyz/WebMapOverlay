@@ -28,6 +28,7 @@ $requiredEntries = @(
   '\src\main\ingame-markers.js',
   '\src\main\marker-projection.js',
   '\src\main\marker-writer.js',
+  '\src\main\popup-hide.js',
   '\src\main\process-memory.js',
   '\src\main\spot-tracker.js',
   '\src\main\vehicle-health.js',

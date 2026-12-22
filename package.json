@@ -27,6 +27,7 @@
       "src/main/native-bridge.js",
       "src/main/overlay-settings.js",
       "src/main/path-safety.js",
+      "src/main/popup-hide.js",
       "src/main/signed-updates.js",
       "src/main/tracker-status.js",
       "src/main/update-signature.js",

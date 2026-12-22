@@ -221,9 +221,13 @@ class AllyTracker {
     return fresh;
   }
 
+  isReceiving(now) {
+    return now - this.lastFrameAt <= FRAME_TIMEOUT_MS;
+  }
+
   // 今の時刻での味方の位置。配信が途切れたら、古い位置は出さない。
   current(now) {
-    if (now - this.lastFrameAt > FRAME_TIMEOUT_MS) return [];
+    if (!this.isReceiving(now)) return [];
     const shown = [];
     for (const [id, { name, motion, until }] of this.wrecks) {
       if (now < until) shown.push({ key: `wreck:${id}`, name, players: 0, ...placeAt(motion, now), health: null, destroyed: true, onVehicle: true });
