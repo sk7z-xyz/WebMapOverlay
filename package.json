@@ -9,6 +9,7 @@
     "productName": "WebMap Overlay",
     "artifactName": "WebMapOverlay-${version}-Installer.${ext}",
     "files": [
+      "src/main/hook-unloader.js",
       "src/main/app-paths.js",
       "src/main/main.js",
       "src/main/native-bridge.js",

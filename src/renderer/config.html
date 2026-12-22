@@ -435,7 +435,10 @@
       return info.gameActive ? 'StormWorks がアクティブ' : 'StormWorks が非アクティブ';
     }
     function displayStateLabel(info) {
-      if (!info.running || info.displayReason === 'stopped') return '停止中';
+      if (!info.running || info.displayReason === 'stopped') {
+        if (info.injectionStatus === 'DLL残留') return '停止中（DLLを外すにはゲームの再起動が必要）';
+        return info.injectionStatus === 'DLL未確認' ? '停止中（DLLが残っている可能性あり。ゲームの再起動で外れます）' : '停止中';
+      }
       if (info.mode === 'injection' && info.injectionStatus === '注入中') return '非表示（ゲーム内描画を開始中）';
       if (info.mode === 'injection' && info.injectionStatus === '失敗') return '非表示（ゲーム内描画の開始に失敗）';
       if (info.mode === 'injection' && info.injectionStatus === '休止') return '非表示（ゲーム内描画は休止中）';

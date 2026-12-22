@@ -10,6 +10,7 @@ const packageJson = require(appPaths.packageJson);
 const windowTrackerScript = require('./window-tracker-script');
 const nativeBridge = require('./native-bridge');
 const { parseTrackerStatus } = require('./tracker-status');
+const { HookUnloader, mayRemainAfter } = require('./hook-unloader');
 const {
   DEFAULT_MAP_ZOOM,
   DEFAULT_OVERLAY_RATIO,
@@ -91,6 +92,8 @@ let overlayDiagnostics = {
 let overlayMode = 'safe';
 let currentStormworksPid = 0;
 let lastInjectedPid = 0;
+// 読み込みに失敗しても、DLL が残っているかもしれないゲーム。停止するときに外す。
+let leftoverHookPid = 0;
 let injectionAttemptInFlight = false;
 let injectionMonitorTimer = null;
 let injectionNativeReady = false;
@@ -99,6 +102,7 @@ let injectionCaptureWidth = 512;
 let injectionCaptureHeight = 512;
 let injectionNavigationId = 0;
 let injectionRequestedByUser = false;
+const hookUnloader = new HookUnloader(spawn);
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
@@ -673,8 +677,48 @@ function scheduleInjectionAttempt(delay = 0) {
   }, Math.max(0, delay));
 }
 
+// ゲームに読み込んだ描画用の DLL を外す。安全に外せないときは、何も描かない状態でゲームの終了まで残る。
+async function unloadInjectedHook(pid) {
+  const executable = injectorPath();
+  const hook = hookDllPath();
+  try {
+    assertNoSymlinkPath(executable);
+    assertNoSymlinkPath(hook);
+  } catch (error) {
+    console.error(`hook unload failed: ${error.message}`);
+    setInjectionStatus('DLL未確認');
+    return;
+  }
+  const result = await hookUnloader.unload(executable, pid, hook);
+  if (result !== 'removed' && !overlaySettings && !isQuitting) {
+    setInjectionStatus(result === 'remains' ? 'DLL残留' : 'DLL未確認', '描画用のDLLは、Stormworksを終了すると外れます。');
+  }
+}
+
+function unloadFromGame() {
+  const pid = lastInjectedPid || leftoverHookPid;
+  lastInjectedPid = 0;
+  leftoverHookPid = 0;
+  if (pid) void unloadInjectedHook(pid);
+}
+
+function finishInjection(detail) {
+  setInjectionStatus('注入済み', detail);
+  if (injectionRequestedByUser) {
+    injectionRequestedByUser = false;
+    const saved = saveSettings({ ...loadSettings(), overlayMode: 'injection', injectionWarningAccepted: true, injectionAutoStartAllowed: true });
+    overlaySettings = { ...overlaySettings, ...saved, overlayMode: 'injection' };
+  }
+  updateInjectionControl(injectionRenderAllowed());
+}
+
 async function attemptInjection() {
   if (overlayMode !== 'injection' || !overlaySettings || isQuitting || injectionAttemptInFlight) return;
+  if (hookUnloader.running) {
+    await hookUnloader.running;
+    scheduleInjectionAttempt();
+    return;
+  }
   if (!currentStormworksPid) {
     setInjectionStatus('待機中', 'Stormworksの起動を待っています');
     scheduleInjectionAttempt(1000);
@@ -685,8 +729,7 @@ async function attemptInjection() {
     return;
   }
   if (lastInjectedPid === currentStormworksPid) {
-    setInjectionStatus('注入済み', 'このStormworksプロセスでは既に注入済みです');
-    updateInjectionControl(injectionRenderAllowed());
+    finishInjection('このStormworksプロセスでは既に注入済みです');
     return;
   }
   const executable = injectorPath();
@@ -715,6 +758,14 @@ async function attemptInjection() {
   });
   const code = child.exitCode;
   injectionAttemptInFlight = false;
+  // 読み込んでいる間に停止されたときは、読み込んだものを残さない。
+  if (mayRemainAfter(code) && (overlayMode !== 'injection' || !overlaySettings || isQuitting)) {
+    void unloadInjectedHook(targetPid);
+    return;
+  }
+  // 今は描けない状態でも、読み込んだことは覚えておく（停止するときに外すため）。
+  if (code === 0) lastInjectedPid = targetPid;
+  else if (mayRemainAfter(code)) leftoverHookPid = targetPid;
   if (overlayMode !== 'injection' || !overlaySettings
     || currentStormworksPid !== targetPid || !stormworksWindowAvailable) {
     if (overlayMode === 'injection' && overlaySettings && currentStormworksPid && stormworksWindowAvailable
@@ -722,14 +773,7 @@ async function attemptInjection() {
     return;
   }
   if (code === 0) {
-    lastInjectedPid = targetPid;
-    setInjectionStatus('注入済み', output.trim() || 'DLLを読み込みました');
-    if (injectionRequestedByUser) {
-      const saved = saveSettings({ ...loadSettings(), overlayMode: 'injection', injectionWarningAccepted: true, injectionAutoStartAllowed: true });
-      overlaySettings = { ...overlaySettings, ...saved, overlayMode: 'injection' };
-    }
-    updateInjectionControl(injectionRenderAllowed());
-    if (currentStormworksPid !== targetPid) scheduleInjectionAttempt(250);
+    finishInjection(output.trim() || 'DLLを読み込みました');
     return;
   }
   const stableByCode = {
@@ -1032,6 +1076,7 @@ function startWindowTracker() {
         trackerRestartAttempts = 0;
         setStormworksState('tracker:exited', false, false, 0);
         lastInjectedPid = 0;
+        leftoverHookPid = 0;
         if (injectionMonitorTimer) {
           clearTimeout(injectionMonitorTimer);
           injectionMonitorTimer = null;
@@ -1192,7 +1237,6 @@ function stopOverlay() {
   overlaySettings = null;
   currentHostUserName = '';
   setStormworksState('lifecycle:stop', false, false, 0);
-  lastInjectedPid = 0;
   stormworksSeenInCurrentSession = false;
   if (trackerProcess) {
     trackerProcess.kill();
@@ -1217,6 +1261,7 @@ function stopOverlay() {
   overlayMode = 'safe';
   injectionNativeReady = false;
   overlayDiagnostics = { displayReason: 'stopped', apiStatus: '未確認', detail: '', updatedAt: Date.now() };
+  unloadFromGame();
   return true;
 }
 
@@ -1801,6 +1846,7 @@ app.on('before-quit', () => {
   if (injectionNativeReady) {
     try { nativeBridge.reset(); } catch (error) { console.error(`before-quit control reset failed: ${error.message}`); }
   }
+  unloadFromGame();
   if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.destroy();
   if (injectionOverlayWindow && !injectionOverlayWindow.isDestroyed()) injectionOverlayWindow.destroy();
 });

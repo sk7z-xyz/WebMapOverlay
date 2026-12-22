@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <GL/gl.h>
 #include <cstdint>
 #include "../include/WebMapOverlayShared.h"
@@ -54,6 +55,7 @@ using GlUseProgram = void(APIENTRY*)(GLuint);
 using GlActiveTexture = void(APIENTRY*)(GLenum);
 using GlBindTexture = void(APIENTRY*)(GLenum, GLuint);
 using GlGenTextures = void(APIENTRY*)(GLsizei, GLuint*);
+using GlDeleteTextures = void(APIENTRY*)(GLsizei, const GLuint*);
 using GlTexParameteri = void(APIENTRY*)(GLenum, GLenum, GLint);
 using GlTexEnvi = void(APIENTRY*)(GLenum, GLenum, GLint);
 using GlTexImage2D = void(APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
@@ -78,7 +80,12 @@ using GlTexCoord2f = void(APIENTRY*)(GLfloat, GLfloat);
 using GlVertex2f = void(APIENTRY*)(GLfloat, GLfloat);
 using GlBindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
 
+// 0 not installed, 1 installing, 2 drawing, 3 hook disabled, 4 releasing before the shutdown,
+// 5 installed but idle because another program has hooked the function after us, -1 failed
 static volatile LONG g_state = 0;
+static volatile LONG g_inFlight = 0;   // calls that are inside HookedSwapBuffers
+static volatile LONG g_glReleased = 0;
+static uint8_t g_patchedBytes[12]{};   // the code around g_target right after we hooked it
 static LPVOID g_target = nullptr;
 static WglSwapBuffers g_originalSwapBuffers = nullptr;
 static HANDLE g_frameMapping = nullptr;
@@ -483,21 +490,54 @@ static bool DrawStaticFrame() {
     }
 }
 
-static BOOL WINAPI HookedSwapBuffers(HDC dc) {
-    if (InterlockedCompareExchange(&g_state, 0, 0) == 2) {
-        EnterCriticalSection(&g_frameLock);
-        DrawStaticFrame();
-        LeaveCriticalSection(&g_frameLock);
+// The textures belong to the context of the game, so only its render thread can delete them.
+static void ReleaseGlObjects() {
+    WglGetCurrentContext getCurrentContext = GetGlProc<WglGetCurrentContext>("wglGetCurrentContext");
+    GlDeleteTextures deleteTextures = GetGlProc<GlDeleteTextures>("glDeleteTextures");
+    HGLRC context = getCurrentContext ? getCurrentContext() : nullptr;
+    if (!context || !deleteTextures) return;
+    for (ContextTexture& item : g_contextTextures) {
+        if (item.context != context) continue;
+        if (item.texture) deleteTextures(1, &item.texture);
+        item = ContextTexture{};
     }
-    return g_originalSwapBuffers ? g_originalSwapBuffers(dc) : FALSE;
 }
+
+#ifndef WEBMAP_OVERLAY_TEST_BEFORE_RETURN
+#define WEBMAP_OVERLAY_TEST_BEFORE_RETURN()
+#endif
+
+static BOOL WINAPI HookedSwapBuffers(HDC dc) {
+    InterlockedIncrement(&g_inFlight);
+    const LONG state = InterlockedCompareExchange(&g_state, 0, 0);
+    if (state == 2 || state == 4) {
+        EnterCriticalSection(&g_frameLock);
+        if (state == 2) DrawStaticFrame();
+        else ReleaseGlObjects();
+        LeaveCriticalSection(&g_frameLock);
+        if (state == 4) InterlockedExchange(&g_glReleased, 1);
+    }
+    const BOOL result = g_originalSwapBuffers ? g_originalSwapBuffers(dc) : FALSE;
+    InterlockedDecrement(&g_inFlight);
+    WEBMAP_OVERLAY_TEST_BEFORE_RETURN();
+    return result;
+}
+
+static uint8_t* PatchedCode() { return static_cast<uint8_t*>(g_target) - 5; } // MinHook may also use the 5 bytes above
+
+static void RememberPatchedCode() { CopyMemory(g_patchedBytes, PatchedCode(), sizeof(g_patchedBytes)); }
 
 extern "C" __declspec(dllexport) int WmoInitializeHook() {
     LONG state = InterlockedCompareExchange(&g_state, 0, 0);
     if (state == 2) return 1;
+    if (state == 5) {
+        InterlockedExchange(&g_state, 2);
+        return 1;
+    }
     if (state == 3 && g_target) {
         MH_STATUS resume = MH_EnableHook(g_target);
         if (resume == MH_OK || resume == MH_ERROR_ENABLED) {
+            RememberPatchedCode();
             InterlockedExchange(&g_state, 2);
             return 1;
         }
@@ -550,7 +590,111 @@ extern "C" __declspec(dllexport) int WmoInitializeHook() {
         InterlockedExchange(&g_state, -1);
         return 0;
     }
+    RememberPatchedCode();
     InterlockedExchange(&g_state, 2);
+    return 1;
+}
+
+static void ReleaseMemory() {
+    if (g_frameView) UnmapViewOfFile(g_frameView);
+    if (g_frameMapping) CloseHandle(g_frameMapping);
+    if (g_controlView) UnmapViewOfFile(g_controlView);
+    if (g_controlMapping) CloseHandle(g_controlMapping);
+    if (g_frameCopy) {
+        VirtualFree(g_frameCopy, 0, MEM_RELEASE);
+        DeleteCriticalSection(&g_frameLock);
+    }
+    g_frameView = nullptr;
+    g_frameMapping = nullptr;
+    g_controlView = nullptr;
+    g_controlMapping = nullptr;
+    g_frameCopy = nullptr;
+    g_frameReady = false;
+    g_frameSequence = 0;
+}
+
+// Call this only while nobody can enter the hook any more. A stopped thread that is neither in the
+// code of this DLL nor in a counted call can never come back, so one good look at each is enough.
+// Nothing here may allocate while a thread is stopped: it could own the lock of the heap.
+static bool AllThreadsHaveLeft() {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&HookedSwapBuffers), &module)) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const DWORD size = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew)->OptionalHeader.SizeOfImage;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    bool left = Thread32First(snapshot, &entry) != FALSE;
+    while (left) {
+        if (entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId()) {
+            HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+            if (thread) {
+                if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                    CONTEXT context{};
+                    context.ContextFlags = CONTEXT_CONTROL;
+                    left = GetThreadContext(thread, &context) && context.Rip - base >= size
+                        && InterlockedCompareExchange(&g_inFlight, 0, 0) == 0;
+                    ResumeThread(thread);
+                } else {
+                    left = false;
+                }
+                DWORD code = STILL_ACTIVE;
+                if (!left && GetExitCodeThread(thread, &code) && code != STILL_ACTIVE) left = true; // it has ended
+                CloseHandle(thread);
+            } else {
+                left = GetLastError() == ERROR_INVALID_PARAMETER; // it has ended
+            }
+        }
+        if (left && !Thread32Next(snapshot, &entry)) {
+            left = GetLastError() == ERROR_NO_MORE_FILES;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return left;
+}
+
+// Removes the hook. 1: nothing in the game uses this DLL any more, FreeLibrary is safe.
+// 2: the DLL has to stay loaded, but it does not draw. WmoInitializeHook starts it again.
+extern "C" __declspec(dllexport) int WmoShutdownHook() {
+    LONG state = InterlockedCompareExchange(&g_state, 0, 0);
+    if (state == 0) return 1;
+    if (state == 1 || state == 4) return 2;
+    if (state == 2 || state == 5) {
+        InterlockedExchange(&g_glReleased, 0);
+        if (InterlockedCompareExchange(&g_state, 4, state) != state) return 2;
+        // A minimised game may not draw. Then the textures stay until the game ends.
+        for (int waited = 0; waited < 300 && !InterlockedCompareExchange(&g_glReleased, 0, 0); waited += 5) Sleep(5);
+        // If another program has hooked the function after us, it still jumps into this DLL.
+        if (memcmp(g_patchedBytes, PatchedCode(), sizeof(g_patchedBytes)) != 0) {
+            InterlockedExchange(&g_state, 5);
+            return 2;
+        }
+        const MH_STATUS status = MH_DisableHook(g_target);
+        if (status != MH_OK && status != MH_ERROR_DISABLED) {
+            InterlockedExchange(&g_state, 5);
+            return 2;
+        }
+        InterlockedExchange(&g_state, 3);
+    }
+    if (g_target) {
+        bool left = false;
+        const ULONGLONG startedAt = GetTickCount64();
+        while (!left && GetTickCount64() - startedAt < 2000) {
+            Sleep(10);
+            left = InterlockedCompareExchange(&g_inFlight, 0, 0) == 0 && AllThreadsHaveLeft();
+        }
+        if (!left) return 2;
+        MH_RemoveHook(g_target);
+        g_target = nullptr;
+        g_originalSwapBuffers = nullptr;
+    }
+    MH_Uninitialize();
+    ReleaseMemory();
+    InterlockedExchange(&g_state, 0);
     return 1;
 }
 

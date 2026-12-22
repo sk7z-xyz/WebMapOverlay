@@ -19,6 +19,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $requiredEntries = @(
   '\src\main\main.js',
+  '\src\main\hook-unloader.js',
   '\src\main\app-paths.js',
   '\src\main\signed-updates.js',
   '\src\main\update-signature.js',
